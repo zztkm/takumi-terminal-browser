@@ -81,18 +81,34 @@ internal sealed class PageHost:Form {
         await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent","{\"type\":\"rawKeyDown\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
         await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent","{\"type\":\"keyUp\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
     }
-    async Task Wheel(string args){
-        string[] parts=args.Split(' ');int x,y,dy;
-        if(parts.Length!=3||!int.TryParse(parts[0],out x)||!int.TryParse(parts[1],out y)||!int.TryParse(parts[2],out dy)
-            ||x<0||y<0||x>=controller.Bounds.Width||y>=controller.Bounds.Height||dy < -3840||dy>3840)throw new ArgumentException();
+    PointF PagePoint(string[] parts,int count){
+        int x,y;
+        if(parts.Length!=count||!int.TryParse(parts[0],out x)||!int.TryParse(parts[1],out y)
+            ||x<0||y<0||x>=controller.Bounds.Width||y>=controller.Bounds.Height)throw new ArgumentException();
         // The PNG and controller bounds use physical pixels; CDP hit tests in CSS pixels.
         double scale=controller.RasterizationScale*controller.ZoomFactor;
-        var wheel=new {type="mouseWheel",x=x/scale,y=y/scale,deltaX=0,deltaY=dy};
-        await page.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",new JavaScriptSerializer().Serialize(wheel));
+        return new PointF((float)(x/scale),(float)(y/scale));
+    }
+    Task DispatchMouse(object input){
+        return page.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",new JavaScriptSerializer().Serialize(input));
+    }
+    async Task Wheel(string args){
+        string[] parts=args.Split(' ');var p=PagePoint(parts,3);int dy;
+        if(!int.TryParse(parts[2],out dy)||dy < -3840||dy>3840)throw new ArgumentException();
+        await DispatchMouse(new {type="mouseWheel",x=p.X,y=p.Y,deltaX=0,deltaY=dy});
+    }
+    async Task PageClick(string args){
+        var p=PagePoint(args.Split(' '),2);
+        await ObserveNavigation(async ()=>{
+            await DispatchMouse(new {type="mousePressed",x=p.X,y=p.Y,button="left",buttons=1,clickCount=1});
+            await DispatchMouse(new {type="mouseReleased",x=p.X,y=p.Y,button="left",buttons=0,clickCount=1});
+        },true);
     }
     async Task<string> Act(string cmd){
         if(cmd.StartsWith("open ",StringComparison.Ordinal)){
             string uri=cmd.Substring(5);if(!Allowed(uri))throw new ArgumentException();await Navigate(()=>page.Navigate(uri));
+        } else if(cmd.StartsWith("click ",StringComparison.Ordinal)){
+            await PageClick(cmd.Substring(6));
         } else if(cmd.StartsWith("wheel ",StringComparison.Ordinal)){
             await Wheel(cmd.Substring(6));
         } else if(cmd.StartsWith("insert ",StringComparison.Ordinal)){

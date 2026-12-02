@@ -27,6 +27,8 @@ pub struct Viewport {
 pub enum InputEvent {
     Key(u16, u16),
     Wheel { cell: (i16, i16), delta: i16 },
+    LeftButton { cell: (i16, i16), down: bool },
+    CancelClick,
 }
 fn decode(r: &Record) -> Option<InputEvent> {
     match r.kind {
@@ -39,10 +41,15 @@ fn decode(r: &Record) -> Option<InputEvent> {
             // SAFETY: MOUSE_EVENT_RECORD was selected by EventType.
             let m = unsafe { r.event.mouse };
             let delta = (m.buttons >> 16) as i16;
-            // Only an unmodified vertical wheel. Low modifier bits are Ctrl/Alt/Shift.
-            (m.flags == 4 && m.modifiers & 0x1f == 0 && delta != 0).then_some(InputEvent::Wheel {
-                cell: (m.position.x, m.position.y),
-                delta,
+            let cell = (m.position.x, m.position.y);
+            // Low modifier bits are Ctrl/Alt/Shift, not Caps/Num/Scroll Lock.
+            Some(match (m.flags, m.modifiers & 0x1f, m.buttons) {
+                (4, 0, _) if delta != 0 => InputEvent::Wheel { cell, delta },
+                (0, 0, buttons @ (0 | 1)) => InputEvent::LeftButton {
+                    cell,
+                    down: buttons == 1,
+                },
+                _ => InputEvent::CancelClick, // motion, other buttons, chords, etc.
             })
         }
         _ => None,
@@ -275,7 +282,43 @@ fn decodes_only_vertical_unmodified_wheel() {
         );
     }
     for args in [(8, 0, 120), (4, 0x10, 120), (1, 0, 120), (4, 0, 0)] {
-        assert_eq!(sample(args.0, args.1, args.2), None);
+        assert_eq!(
+            sample(args.0, args.1, args.2),
+            Some(InputEvent::CancelClick)
+        );
+    }
+}
+#[test]
+fn decodes_plain_left_press_and_release_only() {
+    for (buttons, modifiers, flags, down) in [
+        (1, 0x20, 0, Some(true)),
+        (0, 0, 0, Some(false)),
+        (2, 0, 0, None),
+        (3, 0, 0, None),
+        (1, 0x10, 0, None),
+        (1, 0, 2, None),
+    ] {
+        let cell = (4, 9);
+        let record = Record {
+            kind: 2,
+            event: Event {
+                mouse: MouseEvent {
+                    position: Coord { x: 4, y: 9 },
+                    buttons,
+                    modifiers,
+                    flags,
+                },
+            },
+        };
+        assert_eq!(
+            decode(&record),
+            Some(
+                down.map_or(InputEvent::CancelClick, |down| InputEvent::LeftButton {
+                    cell,
+                    down
+                })
+            )
+        );
     }
 }
 #[test]

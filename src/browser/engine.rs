@@ -177,6 +177,27 @@ mod tests {
     }
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_click_hit_test() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (800, 500))?;
+        let url = "https://rex-browser.invalid/click.html";
+        fs::write(
+            e._dir.0.join("home/click.html"),
+            r#"<!doctype html>
+        <style>*{margin:0}a{display:block;width:50vw;height:50vh}span{display:block;height:100%}</style>
+        <a href="reader.html?wrong"><span>First</span></a>
+        <a href="reader.html" onclick="this.search=event.isTrusted?'hit':'untrusted'"><span>Second</span></a>"#,
+        )?;
+        e.request(&format!("open {url}"))?;
+        assert_eq!(e.request("click 720 375")?.status, url); // blank, not a link
+        let hit = e.request("click 200 375")?;
+        assert_eq!(hit.status, "https://rex-browser.invalid/reader.html?hit");
+        assert_eq!(png_size(&hit.png), Some((800, 500)));
+        assert_eq!(e.request("back")?.status, url);
+        assert!(e.request("click 800 0")?.notice);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_wheel_hit_test() -> io::Result<()> {
         let mut e = Engine::start_at(&host_exe(), (800, 500))?;
         fs::write(

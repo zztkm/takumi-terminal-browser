@@ -19,7 +19,13 @@ use std::{
     time::{Duration, Instant},
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "kitty-probe browse [http(s)://URL]\nBuild once with scripts/Build-Browser.ps1 (requires existing x64 WebView2 runtime + SDK).\nRun in a dedicated Rex pane, no redirection needed. Default: offline HTML home.\nWheel over the page scrolls at the pointer; j/k also scroll. n selects a link, Enter follows it; b/f history, r reload, v redraw/measure,\nTab focuses a page control. i composes plain ASCII text, Enter inserts, Esc cancels.\no opens the address editor. q or Ctrl+C quits.\nTemporary profile, snapshots on actions, not a 30 fps live browser compositor.";
+const HELP: &str = "kitty-probe browse [--vim] [http(s)://URL]
+Build with scripts/Build-Browser.ps1; run in a Rex pane. Default: offline HTML home.
+Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Esc to dismiss, Ctrl+C to quit.
+Vim shortcuts are off by default. Pass --vim to enable the single-letter commands:
+  j/k scroll, n select next link, b/f history, r reload, v redraw, q quit
+  o enter a URL, i compose ASCII text in a focused field (Enter confirms, Esc cancels).
+Temporary profile, snapshots on actions, not a 30 fps live browser compositor.";
 fn bad(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -34,7 +40,35 @@ fn url_ok(s: &str) -> bool {
         && s.len() <= 4096
         && s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+const GEOMETRY_TIMEOUT: Duration = Duration::from_secs(3);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_millis(60);
+fn unsettled(reason: String) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, reason)
+}
+// Rex's three CSI replies and the console viewport do not change atomically.
+// Retry only transient samples. One deadline and one input budget cover all rounds.
+fn retry_geometry(
+    end: Instant,
+    mut sample: impl FnMut(Instant) -> io::Result<Geometry>,
+) -> io::Result<Geometry> {
+    loop {
+        let now = Instant::now();
+        match sample(end.min(now + SAMPLE_TIMEOUT)) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if end.saturating_duration_since(Instant::now()) <= SETTLE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("viewport did not settle: {e}"),
+                    ));
+                }
+                std::thread::sleep(SETTLE);
+            }
+            result => return result,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Geometry {
     grid: Pair,
     px: Pair,
@@ -59,20 +93,34 @@ impl Geometry {
     fn measure(inp: Port, out: Port) -> io::Result<Self> {
         let _vt = console::input_mode(inp, true)?;
         let r = Reader::start(false)?;
+        let mut received = 0;
+        retry_geometry(Instant::now() + GEOMETRY_TIMEOUT, |end| {
+            Self::sample(&r, out, end, &mut received)
+        })
+    }
+    fn sample(r: &Reader, out: Port, end: Instant, received: &mut usize) -> io::Result<Self> {
+        let before = out.cells()?;
         let id = fresh_id();
         out.write(graphics::query(id).as_bytes())?;
         out.write(b"\x1b[14t\x1b[16t\x1b[18t")?;
-        let end = Instant::now() + Duration::from_secs(2);
-        let (mut parser, mut sz, mut ok, mut count) =
-            (Parser::default(), Sizes::default(), false, 0);
+        let (mut parser, mut sz, mut ok) = (Parser::default(), Sizes::default(), false);
         while !ok || !sz.complete() {
-            if Instant::now() >= end || count >= 16384 {
-                return Err(bad("Rex graphics ACK / pixel geometry unavailable"));
+            let wait = end.saturating_duration_since(Instant::now());
+            let packet = if wait.is_zero() {
+                None
+            } else {
+                r.packet(wait)?
+            };
+            let Some(packet) = packet else {
+                return Err(unsettled(format!(
+                    "incomplete Rex replies: graphics ACK={ok}, Win32={before:?}, Rex grid={:?} cell={:?} area={:?}",
+                    sz.grid, sz.cell, sz.area
+                )));
+            };
+            *received += packet.len();
+            if *received > 16384 {
+                return Err(bad("viewport query input limit exceeded"));
             }
-            let packet = r
-                .packet(end.saturating_duration_since(Instant::now()))?
-                .ok_or_else(|| bad("Rex query timed out"))?;
-            count += packet.len();
             for b in packet {
                 if let Some(reply) = parser.push(b) {
                     match reply {
@@ -92,19 +140,22 @@ impl Geometry {
                 }
             }
         }
-        Self::from_sizes(out.cells()?, sz)
+        Self::from_sizes(before, out.cells()?, sz)
     }
-    fn from_sizes(grid: Pair, s: Sizes) -> io::Result<Self> {
+    fn from_sizes(before: Pair, grid: Pair, s: Sizes) -> io::Result<Self> {
         let (Some((cw, ch)), Some(area), Some(vt_grid)) = (s.cell, s.area, s.grid) else {
             return Err(bad("missing size response"));
         };
-        if vt_grid != grid
+        if before != grid
+            || vt_grid != grid
             || cw.checked_mul(grid.0) != Some(area.0)
             || ch.checked_mul(grid.1) != Some(area.1)
             || grid.0 < 10
             || grid.1 < 4
         {
-            return Err(bad("inconsistent or too small console viewport"));
+            return Err(unsettled(format!(
+                "Win32 before={before:?} after={grid:?}, Rex grid={vt_grid:?} cell=({cw}, {ch}) area={area:?}; need matching geometry and at least 10x4 cells"
+            )));
         }
         let px = area;
         if px.0 == 0 || px.1 == 0 || px.0 > 4096 || px.1 > 4096 || px.0 * px.1 > 8294400 {
@@ -129,6 +180,15 @@ fn wheel_delta(cell: (i16, i16), delta: i16, queue: &mut VecDeque<InputEvent>) -
         queue.pop_front();
     }
     -total.clamp(-3840, 3840) // Win32 positive is up; Chromium positive deltaY is down
+}
+// Report a click once, on release in the same visible cell as the press.
+fn click_point(pressed: &mut Option<Pair>, down: bool, hit: Option<Pair>) -> Option<Pair> {
+    if down {
+        *pressed = hit;
+        None
+    } else {
+        pressed.take().filter(|p| Some(*p) == hit)
+    }
 }
 struct Screen {
     out: Port,
@@ -253,17 +313,39 @@ impl Prompt {
         format!("{}{}", self.prefix(), &s[s.len().saturating_sub(keep)..])
     }
 }
-pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
-    let url = args.next().unwrap_or_else(|| HOME.into());
-    if url == "--help" {
+struct BrowseOptions {
+    url: String,
+    vim: bool,
+}
+
+impl BrowseOptions {
+    fn parse(args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
+        let (mut vim, mut url) = (false, None);
+        for arg in args {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(None),
+                "--vim" if !vim => vim = true,
+                _ if url.is_none() && url_ok(&arg) => url = Some(arg),
+                _ => return Err(bad("expected [--vim] [http(s)://URL] (browse --help)")),
+            }
+        }
+        Ok(Some(Self {
+            url: url.unwrap_or_else(|| HOME.into()),
+            vim,
+        }))
+    }
+
+    // Outside a draft, only standard control keys are commands unless opted in.
+    fn accepts_command_key(&self, b: u8) -> bool {
+        self.vim || matches!(b, 27 | b'\t' | b'\r')
+    }
+}
+
+pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
+    let Some(options) = BrowseOptions::parse(args)? else {
         println!("{HELP}");
         return Ok(0);
-    }
-    if args.next().is_some() || !url_ok(&url) {
-        return Err(bad(
-            "expected an absolute HTTP(S) address without credentials (browse --help)",
-        ));
-    }
+    };
     let inp = Port::stdin()?;
     let out = Port::stdout()?;
     inp.mode()?;
@@ -279,15 +361,18 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
         line_row: None,
     };
     out.write(b"\x1b[?1049h\x1b[?25l\x1b[?1006h\x1b[?1000h")?;
-    screen.show(g, &mut engine, &format!("open {url}"))?;
+    screen.show(g, &mut engine, &format!("open {}", options.url))?;
     let mut edit: Option<(Prompt, String)> = None;
     let mut pending = VecDeque::new();
+    let mut pressed = None;
     loop {
         let viewport = out.viewport()?;
         if viewport.size != g.grid {
             g = Geometry::measure(inp, out)?;
             screen.show(g, &mut engine, &format!("resize {}x{}", g.px.0, g.px.1))?;
             edit = None;
+            pressed = None;
+            continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
         if pending.is_empty() {
             if !inp.has_event(150)? {
@@ -298,7 +383,22 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
         let Some(event) = pending.pop_front() else {
             continue;
         };
+        if !matches!(event, InputEvent::LeftButton { .. }) {
+            pressed = None;
+        }
         let (unit, repeat) = match event {
+            InputEvent::CancelClick => continue,
+            InputEvent::LeftButton { cell, down } => {
+                let hit = if edit.is_none() && screen.has_image {
+                    g.page_point(cell, viewport.origin, screen.line_row.is_some())
+                } else {
+                    None
+                };
+                if let Some((x, y)) = click_point(&mut pressed, down, hit) {
+                    screen.show(g, &mut engine, &format!("click {x} {y}"))?;
+                }
+                continue;
+            }
             InputEvent::Key(k, r) => (k, r),
             InputEvent::Wheel { cell, delta } => {
                 let dy = wheel_delta(cell, delta, &mut pending);
@@ -354,6 +454,9 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
                 _ => continue,
             }
         } else {
+            if !options.accepts_command_key(b) {
+                continue;
+            }
             match b {
                 27 => {
                     screen.dismiss(g)?;
@@ -399,6 +502,42 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
 mod tests {
     use super::*;
     #[test]
+    fn vim_commands_require_an_explicit_startup_flag() {
+        let parse = |args: &[&str]| BrowseOptions::parse(args.iter().map(|s| s.to_string()));
+        for (args, url, enabled) in [
+            (&[][..], HOME, false),
+            (&["https://example.org/"], "https://example.org/", false),
+            (&["--vim"], HOME, true),
+            (
+                &["--vim", "https://example.org/"],
+                "https://example.org/",
+                true,
+            ),
+            (
+                &["https://example.org/", "--vim"],
+                "https://example.org/",
+                true,
+            ),
+        ] {
+            let options = parse(args).unwrap().unwrap();
+            assert_eq!(options.url, url);
+            for &key in b"jknbfroivq" {
+                assert_eq!(options.accepts_command_key(key), enabled);
+            }
+            for key in [27, b'\t', b'\r'] {
+                assert!(options.accepts_command_key(key));
+            }
+        }
+        for args in [
+            &["--unknown"][..],
+            &["--vim", "--vim"],
+            &["--vim", "file:///a"],
+            &[HOME, HOME],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+    #[test]
     fn url_and_safe_prompt_text() {
         assert!(url_ok("https://example.org/path?q=x"));
         for s in [
@@ -414,7 +553,7 @@ mod tests {
         assert_eq!(safe_text("a\x1b[H漢", 5), "a?[H?");
     }
     #[test]
-    fn wheel_targets_only_content_relative_to_buffer_window() {
+    fn pointer_targets_only_content_relative_to_buffer_window() {
         let g = Geometry {
             grid: (80, 24),
             px: (800, 480),
@@ -429,11 +568,31 @@ mod tests {
         }
     }
     #[test]
+    fn left_click_needs_a_matching_press_and_release() {
+        let mut pressed = None;
+        let p = Some((35, 50));
+        for (down, hit, expected) in [
+            (false, p, None),
+            (true, p, None),
+            (false, None, None),
+            (true, None, None),
+            (false, p, None),
+            (true, p, None),
+            (false, Some((45, 50)), None),
+            (true, p, None),
+            (false, p, p),
+            (false, p, None),
+        ] {
+            assert_eq!(click_point(&mut pressed, down, hit), expected);
+        }
+    }
+    #[test]
     fn wheel_bursts_preserve_direction_cell_and_key_order() {
         let cell = (1, 4);
         let wheel = |cell, delta| InputEvent::Wheel { cell, delta };
         for fence in [
             InputEvent::Key(113, 1),
+            InputEvent::LeftButton { cell, down: true },
             wheel(cell, 120),
             wheel((2, 4), -120),
         ] {
@@ -444,13 +603,59 @@ mod tests {
         assert_eq!(wheel_delta(cell, 120, &mut VecDeque::new()), -120);
     }
     #[test]
+    fn split_retries_torn_samples_without_using_stale_dimensions() {
+        let old = (80, 24);
+        let split = (64, 61);
+        let px = (704, 1342);
+        let mut reports = [
+            (old, split, old, (640, 384), (8, 16)), // console changed during query
+            (split, split, old, (640, 384), (8, 16)), // Rex still has old pane
+            (split, split, split, (640, 384), (11, 22)), // mixed CSI replies
+            (split, split, split, px, (11, 22)),
+        ]
+        .into_iter();
+        let g = retry_geometry(Instant::now() + GEOMETRY_TIMEOUT, |_| {
+            let (before, after, grid, area, cell) = reports.next().unwrap();
+            Geometry::from_sizes(
+                before,
+                after,
+                Sizes {
+                    grid: Some(grid),
+                    area: Some(area),
+                    cell: Some(cell),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!((g.grid, g.px), (split, px));
+        assert_eq!(g.page_point((63, 60), (0, 0), false), Some((698, 1331)));
+    }
+    #[test]
+    fn persistent_mismatch_has_a_deadline_and_useful_error() {
+        let err = retry_geometry(Instant::now(), |_| {
+            Geometry::from_sizes(
+                (64, 61),
+                (64, 61),
+                Sizes {
+                    grid: Some((80, 24)),
+                    area: Some((640, 384)),
+                    cell: Some((8, 16)),
+                },
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("Win32 before=(64, 61)"));
+        assert!(err.to_string().contains("Rex grid=(80, 24)"));
+    }
+    #[test]
     fn normal_viewport_and_placement_fill_pane() {
         let s = Sizes {
             grid: Some((80, 24)),
             cell: Some((10, 20)),
             area: Some((800, 480)),
         };
-        let g = Geometry::from_sizes((80, 24), s).unwrap();
+        let g = Geometry::from_sizes((80, 24), (80, 24), s).unwrap();
         assert_eq!(g.px, (800, 480));
         assert_eq!(g.placement(false).rows.get(), 24);
         assert_eq!(g.placement(true).rows.get(), 23);

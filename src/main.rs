@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-const HELP:&str="kitty-probe browse [https://URL] (interactive WebView2 prototype; see browse --help)
+const HELP:&str="kitty-probe browse [--vim] [https://URL] (interactive WebView2 prototype; see browse --help)
 kitty-probe scroll cached|refill|ring (30 Hz visual experiment; see scroll --help)
 kitty-probe compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed (see compare --help)
 kitty-probe bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize] (see bench --help)
