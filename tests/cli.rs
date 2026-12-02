@@ -1,0 +1,62 @@
+//! Launch the actual PE with redirected handles. No terminal or Python needed.
+use std::process::{Command, Output, Stdio};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kitty-probe"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn stdout_is_wire_only_even_under_trace() {
+    let r = run(&["chunked", "--trace", "--cells", "14x3"]);
+    assert!(r.status.success());
+    let wire = std::str::from_utf8(&r.stdout).unwrap();
+    let frames: Vec<_> = wire
+        .split("\x1b_G")
+        .skip(1)
+        .map(|tail| tail.split_once("\x1b\\").unwrap().0)
+        .collect();
+    assert_eq!(frames.len(), 12);
+    for (i, frame) in frames.iter().enumerate() {
+        let (keys, data) = frame.split_once(';').unwrap();
+        assert_eq!(data.len(), 4096);
+        assert!(
+            data.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        );
+        if i == 0 {
+            assert!(keys.contains("p=1,c=14,r=3"));
+        }
+        assert!(keys.ends_with(if i == 11 { "m=0" } else { "m=1" }));
+    }
+    assert!(!wire.contains("sent "));
+    assert!(!wire.contains("tx "));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("chunks=12"));
+    assert!(!r.stderr.contains(&0x1b));
+}
+
+#[test]
+fn never_queries_redirected_output() {
+    for args in [
+        &["query"][..],
+        &["bench", "--frames", "1"],
+        &["scroll", "cached"],
+        &["browse"],
+        &["browse", "file:///C:/Windows"],
+        &["compare", "--mode", "auto", "--case", "input"],
+        &["rgb", "--ack"],
+        &["rgb", "--cells", "0x1"],
+    ] {
+        let r = run(args);
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+    }
+    let r = run(&["size", "--cell-px", "7x14"]);
+    let log = String::from_utf8_lossy(&r.stderr);
+    assert!(!r.status.success());
+    assert!(log.contains("7x14 (configured fallback"));
+    assert!(log.contains("unknown"));
+}
