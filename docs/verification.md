@@ -1,6 +1,6 @@
 # 検証記録
 
-このページは基本動作（preview.44）の初回検証。続編: [ページ相当の解像度、更新中の入力、resize / DPI の実測（preview.46）](page-benchmark.md)。
+このページは Rex の基本動作（preview.44）の初回検証と、[Microsoft Windows Terminal での比較](#windows-terminal-での比較)です。Rex の続編: [ページ相当の解像度、更新中の入力、resize / DPI の実測（preview.46）](page-benchmark.md)。
 
 **判定:** この Windows/Rex の組み合わせでは、ネイティブ EXE から direct 転送、GUI 描画、画像の操作、APC 応答受信まで成立した。App・Server・OpenConsole の版、入力モード、ペインに表示クライアントがいるか、を条件に含む結果である。
 
@@ -116,9 +116,38 @@ cargo test --bin kitty-probe live_restore_after_error -- --ignored --test-thread
 
 目視はこのページの比較画像と照合する。描画失敗時も、stdout の VT モード、`tx` ヘッダとチャンク数、`rx` の APC/CSI の違い、待機時間、終了後のモードを個別に記録する。他のアプリの画像があるペインで消去試験をしない。Rex 以外で再現しなければ、同じ Windows 版・実行ファイルを使ったまま端末だけを変えて試す。
 
+## Windows Terminal での比較
+
+2026-12-03、Windows 11 x64（10.0.26300.9974）、`kitty-probe` の release ビルド（`fd18c87`）。各版の `wt.exe` から専用ウィンドウを開き、表示中のタブで stdin/stdout をコンソールにつないだまま実行した。`WindowsTerminal.exe` のパッケージパス、`WT_SESSION`、両ハンドルの `GetConsoleMode` を確認した。起動元から継承した `TERM_PROGRAM=rex` は判定に使っていない。
+
+| 試験 | 安定版 1.25.3131.0 | Canary 1.27.3361.0 |
+|---|---|---|
+| `console` / `size` | VT モード設定と復元に成功。Win32 と CSI 18 t は 120×30、CSI 14 / 16 t も応答 | 同様。Win32 と CSI 18 t は 133×31 |
+| `query --input vt --trace` | DA1 あり、Kitty APC 応答なし（終了 2） | 同左 |
+| `rgb` / `rgba` / `png` / `chunked`（ACK なし） | 全コマンド終了 0、画像は描画されず | 同左 |
+| `rgb --ack --trace` | ACK 待ちがタイムアウト（終了 1） | 同左 |
+| `browse`（既定の Kitty） | 寸法の応答は揃ったが、Kitty ACK がなく初期化失敗（終了 1） | 同左 |
+| Sixel（別送した対照画像） | 描画あり | 描画あり |
+
+各 Kitty 画像は縦にずらして送信し、送信前と各コマンドの直後に `PrintWindow` で実ウィンドウを採取した。両版とも ANSI の緑の背景色は表示され、4 回の Kitty 転送はそれぞれ表示領域の変化が **0 ピクセル**。同じタブに対照としてマゼンタの Sixel 矩形を送ると **3,312 ピクセル**が変化した。直前の Canary 1.27.2821.0 でも Kitty の応答・描画と `browse` は同じ結果（Sixel は未試験）。
+
+**判定:** 検証した Windows Terminal では Kitty 描画経路は利用できない。書き込みが成功しても描画成功ではない。どの内部層で Kitty シーケンスが処理されなかったか、他のバージョンでも同じかは、この試験からは断定しない。後から追加した Sixel 経路は、両版で [`browse --graphics sixel` の実画面を確認](browser.md#windows-terminal-の-sixel-試験実装)した。
+
+追試は Windows Terminal の新規タブの cmd.exe で、リポジトリ直下から実行する。画像試験では stderr だけリダイレクトし、`--ack` なしの表示も確認する。
+
+```bat
+cargo build --release
+target\release\kitty-probe.exe console
+target\release\kitty-probe.exe size --trace
+target\release\kitty-probe.exe query --input vt --trace
+echo query exit=%ERRORLEVEL%
+target\release\kitty-probe.exe png 2>target\wt-png.log
+target\release\kitty-probe.exe browse
+```
+
 ## この検証が証明していないもの
 
-- **NOT TESTED:** 他の Windows/Rex/OpenConsole バージョン、Windows Terminal 自身での画像描画、SSH 越し、WSL。
+- **NOT TESTED:** ここに記載のない Windows/Rex/OpenConsole/Windows Terminal バージョン、SSH 越し、WSL。
 - **NOT TESTED:** 転送途中の GUI resize・フォント/DPI 変更、長時間の高フレームレート転送、巨大な画像、クォータ枯渇、画像 ID が他アプリと衝突した場合。
 - **NOT TESTED:** 各中間層の内部バイト単位のトレース。表示・一致する応答は end-to-end の確認であり、すべての APC が全ホストで透過という意味ではない。
 - 強制終了時の復元保証はない。次段階では対象バージョン範囲を決め、実ページ相当の解像度で転送時間、入力の欠落、resize 中の表示一貫性を計測してからブラウザエンジンと結合する。

@@ -23,11 +23,12 @@ use std::{
     time::Duration,
 };
 
-const HELP:&str="kitty-probe browse [--vim] [https://URL] (interactive WebView2 prototype; see browse --help)
+const HELP:&str="kitty-probe browse [--graphics kitty|sixel] [--vim] [https://URL] (interactive WebView2 prototype; see browse --help)
 kitty-probe scroll cached|refill|ring (30 Hz visual experiment; see scroll --help)
 kitty-probe compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed (see compare --help)
 kitty-probe bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize] (see bench --help)
 kitty-probe info | console | query | size | rgb | rgba | png | chunked | placement | update | delete | demo
+kitty-probe sixel         fixed 80x48 visual probe, no acknowledgement
   --trace                 escaped wire diagnostics to stderr (payload previews)
   --input MODE            vt (ReadFile), events (ReadConsoleInputW), raw (ReadFile VT off), vt-events
   --ack                   request per-transfer/put replies during display probes
@@ -219,7 +220,7 @@ fn run() -> io::Result<u8> {
             return Ok(0);
         }
         "info" | "console" | "query" | "size" | "rgb" | "rgba" | "png" | "chunked"
-        | "placement" | "update" | "delete" | "demo" => (),
+        | "placement" | "update" | "delete" | "demo" | "sixel" => (),
         _ => return Err(invalid("unknown command; see --help")),
     }
     let o = Options::parse(cmd, args)?;

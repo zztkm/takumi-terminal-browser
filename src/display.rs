@@ -2,6 +2,7 @@ use crate::{Options, Wire, fresh_id, input, pattern};
 use kitty_probe::{
     graphics::{self, Pixels, Placement, Replies},
     response::Reply,
+    sixel,
 };
 use std::{io, num::NonZeroU32 as Id, thread};
 
@@ -57,6 +58,16 @@ fn command(
 }
 
 pub fn draw(w: &mut Wire, o: &Options) -> io::Result<()> {
+    if o.command == "sixel" {
+        if o.ack {
+            return Err(crate::invalid("Sixel has no per-image acknowledgement"));
+        }
+        let data = sixel::encode(80, 48, &pattern::gradient(80, 48, false, false))?;
+        w.send(&data)?;
+        w.send("\r\n")?;
+        w.note(format!("sent Sixel 80x48 wire={} bytes", data.len()));
+        return Ok(());
+    }
     let id = fresh_id();
     let p = Placement {
         id: Id::MIN,

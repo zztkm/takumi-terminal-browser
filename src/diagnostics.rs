@@ -61,6 +61,12 @@ impl Wire {
                     payload[..32].escape_default(),
                     payload.len() - 34
                 )
+            } else if data.starts_with("\x1bP") && data.len() > 66 {
+                format!(
+                    "{}...<{} bytes>\\x1b\\\\",
+                    data.as_bytes()[..64].escape_ascii(),
+                    data.len() - 66
+                )
             } else {
                 data.escape_default().to_string()
             };

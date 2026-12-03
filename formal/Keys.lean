@@ -5,15 +5,11 @@ import Std
    `open:` requests URL validation, not necessarily navigation. -/
 namespace BrowserKeys
 
-inductive Kind where | address | text
-  deriving DecidableEq, Repr
 inductive State where
-  | normal | draft (kind : Kind) (chars : List Char) | stopped
+  | normal | address (chars : List Char) | editing | stopped
   deriving DecidableEq, Repr
 
 abbrev Result := State × String
-
-def limit : Kind → Nat | .address => 4096 | .text => 1024
 
 def inNormal (vim ready : Bool) (u : Nat) : Result :=
   if u = 9 then (.normal, "tab")
@@ -29,27 +25,35 @@ def inNormal (vim ready : Bool) (u : Nat) : Result :=
     | 114 => (.normal, "reload")
     | 118 => (.normal, "redraw")
     | 113 => (.stopped, "quit")
-    | 111 => (.draft .address [], "draft")
-    | 105 => (if ready then .draft .text [] else .normal, "begin-text")
+    | 111 => (.address [], "draft")
+    | 105 => (if ready then .editing else .normal, "begin-text")
     | _ => (.normal, "ignore")
   else (.normal, "ignore")
 
-def inDraft (k : Kind) (xs : List Char) (u n : Nat) : Result :=
+def inAddress (xs : List Char) (u n : Nat) : Result :=
   if u = 27 then (.normal, "dismiss")
-  else if u = 13 then
-    (.normal, (if k = .text then "insert:" else "open:") ++ String.mk xs)
-  else if u = 8 ∨ u = 127 then (.draft k (xs.take (xs.length - n)), "draft")
-  else if 32 ≤ u ∧ u ≤ 126 ∧ (u ≠ 32 ∨ k = .text) then
-    let count := min n (limit k - xs.length)
-    (.draft k (xs ++ List.replicate count (Char.ofNat u)), "draft")
-  else (.draft k xs, "ignore")
+  else if u = 13 then (.normal, "open:" ++ String.mk xs)
+  else if u = 8 ∨ u = 127 then (.address (xs.take (xs.length - n)), "draft")
+  else if 33 ≤ u ∧ u ≤ 126 then
+    let count := min n (4096 - xs.length)
+    (.address (xs ++ List.replicate count (Char.ofNat u)), "draft")
+  else (.address xs, "ignore")
+
+-- The WebView owns the value/caret. These are effects, not an emulated text buffer.
+def inEditing (u n : Nat) : Result :=
+  if u = 27 then (.normal, "end-text")
+  else if u = 8 ∨ u = 127 then (.editing, s!"key:8:{min n 64}")
+  else if u = 9 ∨ u = 13 then (.editing, s!"key:{u}:1")
+  else if 32 ≤ u ∧ u ≤ 126 then (.editing, s!"text:{u}:{min n 1024}")
+  else (.editing, "ignore")
 
 def step (vim ready : Bool) (s : State) (u n : Nat) : Result :=
   if n = 0 ∨ s = .stopped then (s, "ignore")
   else if u = 3 then (.stopped, "quit")
   else match s with
     | .normal => inNormal vim ready u
-    | .draft k xs => inDraft k xs u n
+    | .address xs => inAddress xs u n
+    | .editing => inEditing u n
     | .stopped => (.stopped, "ignore")
 
 /-- Stronger than just j/q: all printable ASCII is inert outside a draft without --vim. -/
@@ -79,23 +83,23 @@ theorem plain_trace (ready : Bool) (ks : List (Nat × Nat))
     have ht : ∀ x ∈ ks, 32 ≤ x.1 ∧ x.1 ≤ 126 := fun x hx => h x (List.mem_cons_of_mem _ hx)
     simp [runKeys, plain_printable k.1 k.2 ready hk.1 hk.2, ih ht]
 
-/-- A printable q in either draft is data (possibly truncated at capacity), never quit. -/
-theorem draft_q (vim ready : Bool) (k : Kind) (xs : List Char) (n : Nat) :
-    step vim ready (.draft k xs) 113 (n+1) =
-      (.draft k (xs ++ List.replicate (min (n+1) (limit k - xs.length)) 'q'), "draft") := by
-  simp [step, inDraft]
+/-- A printable q while editing is forwarded as text, never quit. -/
+theorem editing_q (vim ready : Bool) (n : Nat) :
+    step vim ready .editing 113 (n+1) = (.editing, s!"text:{(113 : Nat)}:{min (n+1) 1024}") := by
+  simp [step, inEditing]
 
-/-- Backspace and DEL consume the entire repeat count without underflow. -/
-theorem erase_repeat (vim ready : Bool) (k : Kind) (xs : List Char) (n u : Nat)
-    (key : u = 8 ∨ u = 127) : step vim ready (.draft k xs) u (n+1) =
-      (.draft k (xs.take (xs.length - (n+1))), "draft") := by
-  rcases key with rfl | rfl <;> simp [step, inDraft]
+/-- Backspace and DEL in the URL draft consume the entire repeat count without underflow. -/
+theorem erase_repeat (vim ready : Bool) (xs : List Char) (n u : Nat)
+    (key : u = 8 ∨ u = 127) : step vim ready (.address xs) u (n+1) =
+      (.address (xs.take (xs.length - (n+1))), "draft") := by
+  rcases key with rfl | rfl <;> simp [step, inAddress]
 
 -- Replays the same checked-in observations as Rust's shared_keyboard_traces.
 def observation : State → String × Nat
   | .normal => ("normal", 0)
   | .stopped => ("stopped", 0)
-  | .draft k xs => (if k = .text then "text" else "address", xs.length)
+  | .editing => ("text", 0)
+  | .address xs => ("address", xs.length)
 
 def checkTraces (input : String) : IO Unit := do
   let mut vim := false

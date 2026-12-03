@@ -45,6 +45,19 @@ fn stdout_is_wire_only_even_under_trace() {
 }
 
 #[test]
+fn sixel_is_one_dcs_without_kitty_or_raw_diagnostics() {
+    let r = run(&["sixel", "--trace"]);
+    assert!(r.status.success());
+    let wire = std::str::from_utf8(&r.stdout).unwrap();
+    let image = wire.strip_prefix("\x1bP0;1;0q\"1;1;80;48").unwrap();
+    let image = image.strip_suffix("\x1b\\\r\n").unwrap();
+    assert!(!image.contains('\x1b'));
+    assert_eq!(image.matches('-').count(), 7);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("sent Sixel 80x48"));
+    assert!(!r.stderr.contains(&0x1b));
+}
+
+#[test]
 fn never_queries_redirected_output() {
     for args in [
         &["query"][..],
@@ -52,6 +65,7 @@ fn never_queries_redirected_output() {
         &["scroll", "cached"],
         &["browse"],
         &["browse", "file:///C:/Windows"],
+        &["browse", "--graphics", "sixel"],
         &["compare", "--mode", "auto", "--case", "input"],
         &["rgb", "--ack"],
         &["rgb", "--cells", "0x1"],

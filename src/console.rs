@@ -23,9 +23,16 @@ pub struct Viewport {
     pub size: (u32, u32),
     pub origin: (i16, i16),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyPress {
+    pub unit: u16,
+    pub repeat: u16,
+    pub virtual_key: u16,
+    pub modifiers: u32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
-    Key(u16, u16),
+    Key(KeyPress),
     Wheel { cell: (i16, i16), delta: i16 },
     LeftButton { cell: (i16, i16), down: bool },
     CancelClick,
@@ -35,7 +42,14 @@ fn decode(r: &Record) -> Option<InputEvent> {
         1 => {
             // SAFETY: KEY_EVENT_RECORD was selected by EventType.
             let k = unsafe { r.event.key };
-            (k.down != 0 && k.unit != 0).then_some(InputEvent::Key(k.unit, k.repeat))
+            // Navigation/edit keys need their virtual key even with UnicodeChar=0.
+            let visible = k.unit != 0 || matches!(k.virtual_key, 8 | 9 | 13 | 27 | 35..=40 | 46);
+            (k.down != 0 && visible).then_some(InputEvent::Key(KeyPress {
+                unit: k.unit,
+                repeat: k.repeat,
+                virtual_key: k.virtual_key,
+                modifiers: k.modifiers,
+            }))
         }
         2 => {
             // SAFETY: MOUSE_EVENT_RECORD was selected by EventType.
@@ -168,7 +182,7 @@ impl Port {
         let mut one = [Record::default()];
         Ok(match self.records(&mut one)? {
             1 => match decode(&one[0]) {
-                Some(InputEvent::Key(k, r)) => Some((k, r)),
+                Some(InputEvent::Key(k)) if k.unit != 0 => Some((k.unit, k.repeat)),
                 _ => None,
             },
             _ => None,
@@ -255,6 +269,35 @@ fn live_restore_after_error() -> io::Result<()> {
     );
     assert_eq!((i.mode()?, o.mode()?), old);
     Ok(())
+}
+
+#[test]
+fn browser_decodes_virtual_edit_keys_without_unicode() {
+    let decode_key = |virtual_key, down| {
+        decode(&Record {
+            kind: 1,
+            event: Event {
+                key: KeyEvent {
+                    virtual_key,
+                    down,
+                    repeat: 3,
+                    modifiers: 16,
+                    ..KeyEvent::default()
+                },
+            },
+        })
+    };
+    assert_eq!(
+        decode_key(46, 1),
+        Some(InputEvent::Key(KeyPress {
+            unit: 0,
+            repeat: 3,
+            virtual_key: 46,
+            modifiers: 16,
+        }))
+    );
+    assert_eq!(decode_key(46, 0), None);
+    assert_eq!(decode_key(17, 1), None);
 }
 
 #[test]

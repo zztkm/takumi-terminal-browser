@@ -16,7 +16,7 @@ reset plain
 27 1 0 dismiss normal 0
 3 1 0 quit stopped 0
 9 1 0 ignore stopped 0
-# Vim: editing is gated by WebView readiness. j and q are text in a draft.
+# Vim: editing is gated by WebView readiness. j and q are forwarded as text.
 reset vim
 106 1 0 down normal 0
 107 1 0 up normal 0
@@ -27,12 +27,15 @@ reset vim
 118 1 0 redraw normal 0
 105 1 0 begin-text normal 0
 105 1 1 begin-text text 0
-106 1 0 draft text 1
-113 3 0 draft text 4
-8 3 0 draft text 1
-32 1 0 draft text 2
-113 1 0 draft text 3
-13 1 0 insert:j%20q normal 0
+106 1 0 text:106:1 text 0
+113 3 0 text:113:3 text 0
+8 3 0 key:8:3 text 0
+127 65535 0 key:8:64 text 0
+32 1 0 text:32:1 text 0
+113 1 0 text:113:1 text 0
+13 1 0 key:13:1 text 0
+9 1 0 key:9:1 text 0
+27 1 0 end-text normal 0
 # Address: space, non-ASCII and Tab do not become commands. DEL respects repeat.
 111 1 0 draft address 0
 32 1 0 ignore address 0
@@ -45,7 +48,7 @@ reset vim
 111 1 0 draft address 0
 27 1 0 dismiss normal 0
 105 1 1 begin-text text 0
-97 65535 0 draft text 1024
+97 65535 0 text:97:1024 text 0
 3 1 0 quit stopped 0
 reset vim
 113 0 0 ignore normal 0

@@ -13,19 +13,29 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
+#[derive(Clone, Copy)]
+pub(super) enum Capture {
+    Png,
+    Rgb,
+}
 pub(super) struct Frame {
     pub edit_ready: bool,
     pub status: String,
     pub notice: bool,
-    pub png: Vec<u8>,
+    pub image: Vec<u8>,
+    pub size: Option<(u32, u32)>,
 }
-fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
+fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let mut header = [0; 16];
     r.read_exact(&mut header)?;
     let text = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     let n = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
-    if &header[..4] != b"RBW3" {
+    let magic = match capture {
+        Capture::Png => b"RBW7",
+        Capture::Rgb => b"RBW8",
+    };
+    if &header[..4] != magic {
         return Err(bad(
             "WebView2 host protocol mismatch; rebuild with scripts/Build-Browser.ps1",
         ));
@@ -35,16 +45,36 @@ fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
     }
     let mut msg = vec![0; text];
     r.read_exact(&mut msg)?;
-    let mut png = vec![0; n];
-    r.read_exact(&mut png)?;
+    let (n, raw_size) = if matches!(capture, Capture::Rgb) && n != 0 {
+        if n < 8 {
+            return Err(bad("missing WebView2 RGB dimensions"));
+        }
+        let mut dimensions = [0; 8];
+        r.read_exact(&mut dimensions)?;
+        let w = u32::from_le_bytes(dimensions[..4].try_into().unwrap());
+        let h = u32::from_le_bytes(dimensions[4..].try_into().unwrap());
+        if kitty_probe::sixel::rgb_len(w, h) != Some(n - 8) {
+            return Err(bad("invalid WebView2 RGB dimensions or length"));
+        }
+        (n - 8, Some((w, h)))
+    } else {
+        (n, None)
+    };
+    let mut image = vec![0; n];
+    r.read_exact(&mut image)?;
+    let size = match capture {
+        Capture::Png => png_size(&image),
+        Capture::Rgb => raw_size,
+    };
     Ok(Frame {
         edit_ready: flags & 1 != 0,
         notice: flags & 2 != 0,
         status: String::from_utf8_lossy(&msg).into_owned(),
-        png,
+        image,
+        size,
     })
 }
-pub(super) fn png_size(b: &[u8]) -> Option<(u32, u32)> {
+fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     if b.get(..16)? != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
         return None;
     }
@@ -97,13 +127,14 @@ pub(super) struct Engine {
     _dir: Workspace,
 }
 impl Engine {
-    pub fn start(size: (u32, u32)) -> io::Result<Self> {
+    pub fn start(size: (u32, u32), capture: Capture) -> io::Result<Self> {
         Self::start_at(
             &env::current_exe()?.with_file_name("terminal-browser-host.exe"),
             size,
+            capture,
         )
     }
-    fn start_at(exe: &Path, (w, h): (u32, u32)) -> io::Result<Self> {
+    fn start_at(exe: &Path, (w, h): (u32, u32), capture: Capture) -> io::Result<Self> {
         if !exe.is_file() || !exe.with_file_name("webview2.paths").is_file() {
             return Err(bad(
                 "Browser host missing. Run scripts/Build-Browser.ps1 first.",
@@ -121,14 +152,14 @@ impl Engine {
             }
         }
         // This host speaks over pipes; it never needs a terminal of its own.
-        let mut child = cmd
-            .creation_flags(CREATE_NO_WINDOW)
+        cmd.creation_flags(CREATE_NO_WINDOW)
             .arg(&dir.0)
             .arg(w.to_string())
-            .arg(h.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .arg(h.to_string());
+        if matches!(capture, Capture::Rgb) {
+            cmd.arg("rgb");
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut pipe = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         let engine = Self {
@@ -140,7 +171,7 @@ impl Engine {
             .name("WebView2 frame pipe".into())
             .spawn(move || {
                 loop {
-                    let result = read_frame(&mut pipe);
+                    let result = read_frame(&mut pipe, capture);
                     let stop = result.is_err();
                     if tx.send(result).is_err() || stop {
                         break;
@@ -191,7 +222,7 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_idle_canvas_refresh() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (320, 200))?;
+        let mut e = Engine::start_at(&host_exe(), (320, 200), Capture::Png)?;
         let home = e._dir.0.join("home");
         // Gate the one canvas paint until *after* we have the first PNG. No DOM
         // mutation, navigation, input command or manual "paint" makes it visible.
@@ -207,18 +238,18 @@ mod tests {
             } check();</script>"#,
         )?;
         let initial = e.request("open https://rex-browser.invalid/canvas.html")?;
-        assert_eq!(png_size(&initial.png), Some((320, 200)));
+        assert_eq!(initial.size, Some((320, 200)));
         let idle = e.request("refresh")?;
-        assert!(!idle.notice && idle.png.is_empty());
+        assert!(!idle.notice && idle.image.is_empty());
         fs::write(home.join("signal.txt"), "go")?;
         let end = Instant::now() + Duration::from_secs(8);
         loop {
             thread::sleep(Duration::from_millis(200));
             let f = e.request("refresh")?;
             assert!(!f.notice, "{}", f.status);
-            if !f.png.is_empty() {
-                assert_eq!(png_size(&f.png), Some((320, 200)));
-                assert_ne!(initial.png, f.png);
+            if !f.image.is_empty() {
+                assert_eq!(f.size, Some((320, 200)));
+                assert_ne!(initial.image, f.image);
                 break;
             }
             assert!(Instant::now() < end, "no autonomous canvas update");
@@ -226,13 +257,13 @@ mod tests {
         // Once the change was sent, subsequent checks don't retransmit the page.
         thread::sleep(Duration::from_millis(300));
         let settled = e.request("refresh")?;
-        assert!(!settled.notice && settled.png.is_empty());
+        assert!(!settled.notice && settled.image.is_empty());
         Ok(())
     }
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_click_hit_test() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500))?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
         let url = "https://rex-browser.invalid/click.html";
         fs::write(
             e._dir.0.join("home/click.html"),
@@ -245,15 +276,93 @@ mod tests {
         assert_eq!(e.request("click 720 375")?.status, url); // blank, not a link
         let hit = e.request("click 200 375")?;
         assert_eq!(hit.status, "https://rex-browser.invalid/reader.html?hit");
-        assert_eq!(png_size(&hit.png), Some((800, 500)));
+        assert_eq!(hit.size, Some((800, 500)));
         assert_eq!(e.request("back")?.status, url);
         assert!(e.request("click 800 0")?.notice);
         Ok(())
     }
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_click_edit() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        fs::write(
+            e._dir.0.join("home/click-edit.html"),
+            r#"<!doctype html>
+        <style>*{box-sizing:border-box} form>*{position:absolute;left:10%;width:60%;height:12%}</style>
+        <form action="reader.html">
+          <input name="note" style="top:5%">
+          <input style="top:24%" readonly value="Read only">
+          <input style="top:43%" type="password">
+          <button style="top:62%">Send</button>
+        </form>
+        <a href="focused.html" style="position:absolute;top:83%;left:10%;width:60%;height:10%">Other page</a>"#,
+        )?;
+        fs::write(
+            e._dir.0.join("home/focused.html"),
+            r#"<!doctype html><input autofocus>"#,
+        )?;
+        let url = "https://rex-browser.invalid/click-edit.html";
+        e.request(&format!("open {url}"))?;
+        for cmd in [
+            "click-edit 720 375", // blank
+            "click-edit 200 145", // readonly
+            "click-edit 200 240", // password
+            "click 200 50",       // Vim click focuses only
+        ] {
+            let f = e.request(cmd)?;
+            assert_eq!(f.status, url, "{cmd}");
+            assert!(!f.edit_ready && !f.notice, "{cmd}");
+        }
+        let focused = e.request("click-edit 200 50")?;
+        assert!(focused.edit_ready && !focused.notice);
+        for cmd in [
+            "form-text KGP qX",
+            "form-key 8 1 0", // Backspace removes X
+            "form-text 78",
+            "form-key 37 1 0", // Left moves the caret before 8
+            "form-key 46 1 0", // Delete removes 8
+        ] {
+            let f = e.request(cmd)?;
+            assert!(f.edit_ready && !f.notice, "{cmd}");
+            assert!(f.image.is_empty(), "edits don't capture on every key");
+        }
+        let updated = e.request("refresh")?;
+        assert!(updated.edit_ready && !updated.notice);
+        assert_eq!(updated.size, Some((800, 500)));
+        assert_ne!(updated.image, focused.image);
+        let f = e.request("form-key 13 1 0")?; // Native Enter submits the single-line form.
+        assert!(!f.edit_ready && !f.notice);
+        assert_eq!(
+            f.status,
+            "https://rex-browser.invalid/reader.html?note=KGP+q7"
+        );
+
+        assert_eq!(e.request("back")?.status, url);
+        let f = e.request("click-edit 200 435")?;
+        assert_eq!(f.status, "https://rex-browser.invalid/focused.html");
+        assert!(!f.edit_ready && !f.notice);
+        // The destination's field is editable, but only on explicit request here.
+        assert!(e.request("begin-text")?.edit_ready);
+
+        assert_eq!(e.request(&format!("open {url}"))?.status, url);
+        assert!(e.request("tab-edit")?.edit_ready);
+        assert!(!e.request("form-key 9 1 0")?.edit_ready); // Moves to the read-only field.
+        assert!(e.request("shift-tab-edit")?.edit_ready);
+        assert!(e.request("form-text kept")?.edit_ready);
+        assert!(!e.request("end-text")?.edit_ready); // Escape blurs without undoing edits.
+        assert!(e.request("begin-text")?.notice); // The field really lost focus.
+        assert!(e.request("form-text ignored")?.notice);
+        assert_eq!(
+            e.request("click-edit 200 330")?.status,
+            "https://rex-browser.invalid/reader.html?note=kept"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_wheel_hit_test() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500))?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
         fs::write(
             e._dir.0.join("home/wheel.html"),
             r#"<!doctype html>
@@ -270,7 +379,7 @@ mod tests {
         ] {
             e.request("open https://rex-browser.invalid/wheel.html")?;
             for cmd in commands {
-                assert_eq!(png_size(&e.request(cmd)?.png), Some((800, 500)));
+                assert_eq!(e.request(cmd)?.size, Some((800, 500)));
             }
             e.request("next")?;
             assert_eq!(
@@ -284,26 +393,23 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_navigation() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500))?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
         let path = e._dir.0.clone();
         let home = e.request(&format!("open {}", super::super::HOME))?;
-        assert_eq!(png_size(&home.png), Some((800, 500)));
+        assert_eq!(home.size, Some((800, 500)));
         assert_eq!(home.status, super::super::HOME);
         assert!(!home.notice); // Current URL is metadata, not a displayable status line.
         let scroll = e.request("down")?;
-        assert_eq!(png_size(&scroll.png), Some((800, 500)));
-        assert_ne!(scroll.png, home.png);
+        assert_eq!(scroll.size, Some((800, 500)));
+        assert_ne!(scroll.image, home.image);
         e.request("next")?;
         let reader = e.request("follow")?;
         assert_eq!(reader.status, "https://rex-browser.invalid/reader.html");
-        assert_ne!(reader.png, home.png);
+        assert_ne!(reader.image, home.image);
         assert_eq!(e.request("back")?.status, home.status);
         assert_eq!(e.request("forward")?.status, reader.status);
-        assert_eq!(
-            png_size(&e.request("resize 640x360")?.png),
-            Some((640, 360))
-        );
-        assert!(e.request("open file:///C:/")?.png.is_empty());
+        assert_eq!(e.request("resize 640x360")?.size, Some((640, 360)));
+        assert!(e.request("open file:///C:/")?.image.is_empty());
         assert_eq!(e.request("paint")?.status, reader.status);
         e.request(&format!("open {}", super::super::HOME))?;
         let denied = e.request("begin-text")?;
@@ -311,25 +417,56 @@ mod tests {
         e.request("next")?;
         e.request("tab")?;
         assert!(e.request("begin-text")?.edit_ready);
-        assert_eq!(e.request("insert jq Rex!")?.status, home.status);
-        e.request("tab")?;
+        assert_eq!(e.request("form-text jq Rex!")?.status, home.status);
+        assert!(!e.request("form-key 9 1 0")?.edit_ready);
         assert_eq!(
             e.request("follow")?.status,
             "https://rex-browser.invalid/reader.html?note=jq+Rex%21"
         );
-        assert_ne!(e.request("insert x")?.status, reader.status);
+        assert!(e.request("form-text x")?.notice);
         drop(e);
         assert!(!path.exists());
         Ok(())
     }
     #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_rgb_snapshot() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (319, 200), Capture::Rgb)?;
+        fs::write(
+            e._dir.0.join("home/rgb.html"),
+            "<!doctype html><style>body{background:#ff0000}div{height:100px;background:#0000ff}</style><div></div>",
+        )?;
+        let f = e.request("open https://rex-browser.invalid/rgb.html")?;
+        assert_eq!(f.size, Some((319, 200)));
+        // An odd width requires stripping bitmap stride padding; check both channels & rows.
+        let pixel = |x: usize, y: usize| &f.image[(319 * y + x) * 3..][..3];
+        assert_eq!(pixel(100, 50), &[0, 0, 255]);
+        assert_eq!(pixel(100, 150), &[255, 0, 0]);
+        assert_eq!(e.request("resize 320x180")?.size, Some((320, 180)));
+        assert!(e.request("open file:///C:/")?.image.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_frames() {
-        let mut b = b"RBW3\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
-        let f = read_frame(&mut b).unwrap();
+        let mut b = b"RBW7\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
+        let f = read_frame(&mut b, Capture::Png).unwrap();
         assert_eq!(f.status, "url");
-        assert_eq!(f.png, b"xy");
-        assert!(read_frame(&mut b"RBW3\0\0\0\0\xff\xff\xff\xff\0\0\0\0".as_slice()).is_err());
-        assert!(read_frame(&mut b"RBW2\0\0\0\0\0\0\0\0\0\0\0\0".as_slice()).is_err());
+        assert_eq!(f.image, b"xy");
+        for b in [
+            b"RBW7\0\0\0\0\xff\xff\xff\xff\0\0\0\0",
+            b"RBW5\0\0\0\0\0\0\0\0\0\0\0\0",
+        ] {
+            assert!(read_frame(&mut b.as_slice(), Capture::Png).is_err());
+        }
+        let rgb = b"RBW8\0\0\0\0\x0b\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x12\x34\x56";
+        let f = read_frame(&mut rgb.as_slice(), Capture::Rgb).unwrap();
+        assert_eq!(f.size, Some((1, 1)));
+        assert_eq!(f.image, [0x12, 0x34, 0x56]);
+        let mut corrupt = *rgb;
+        corrupt[16] = 2; // byte count doesn't match dimensions
+        assert!(read_frame(&mut corrupt.as_slice(), Capture::Rgb).is_err());
+        assert!(read_frame(&mut rgb.as_slice(), Capture::Png).is_err());
         assert_eq!(
             png_size(include_bytes!("../../fixtures/tiles.png")),
             Some((8, 8))

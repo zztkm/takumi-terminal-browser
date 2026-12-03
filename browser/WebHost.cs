@@ -3,6 +3,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -19,7 +20,7 @@ internal static class WebHost {
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [STAThread] static int Main(string[] args) {
         try {
-            if(args.Length!=3 || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
+            if((args.Length!=3 && !(args.Length==4 && args[3]=="rgb")) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
             string[] paths=File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"webview2.paths"));
             if(paths.Length!=2 || !Path.IsPathRooted(paths[0]) || !Path.IsPathRooted(paths[1])) return 2;
             Assembly core=Assembly.LoadFrom(paths[0]);
@@ -32,12 +33,12 @@ internal static class WebHost {
         CoreWebView2Environment.SetLoaderDllFolderPath(native);
         var size=new Size(int.Parse(args[1]),int.Parse(args[2]));
         if(size.Width<1||size.Height<1||size.Width>4096||size.Height>4096||(long)size.Width*size.Height>8294400)return 2;
-        using(var host=new PageHost(args[0],size)){Application.Run(host);return host.Result;}
+        using(var host=new PageHost(args[0],size,args.Length==4)){Application.Run(host);return host.Result;}
     }
 }
 
 internal sealed class PageHost:Form {
-    readonly string root; readonly Size pixels;
+    readonly string root; readonly Size pixels; readonly bool rawRgb;
     readonly Stream stdout=Console.OpenStandardOutput();
     CoreWebView2Controller controller; CoreWebView2 page;
     public int Result=1;
@@ -50,8 +51,8 @@ internal sealed class PageHost:Form {
     readonly Stopwatch sinceCapture=Stopwatch.StartNew();
     byte[] lastDigest;
     protected override bool ShowWithoutActivation {get{return true;}}
-    public PageHost(string root,Size pixels){
-        this.root=root;this.pixels=pixels;
+    public PageHost(string root,Size pixels,bool rawRgb){
+        this.root=root;this.pixels=pixels;this.rawRgb=rawRgb;
         FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
         AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
         Shown+=async delegate{await Loop();};
@@ -94,10 +95,64 @@ internal sealed class PageHost:Form {
             if(!await done.Task)throw new IOException("Navigation failed");
         }finally{page.NavigationStarting-=start;page.NavigationCompleted-=finish;}
     }
-    const string Editable="(()=>{const e=document.activeElement;return !!e&&!e.disabled&&!e.readOnly&&(e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&['text','search','url','email','tel'].includes(e.type)))})()";
-    async Task Tab(){
-        await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent","{\"type\":\"rawKeyDown\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
-        await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent","{\"type\":\"keyUp\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
+    const string ClickEdit="click-edit ", FormText="form-text ", FormKey="form-key ";
+    const string Editable="(()=>{const e=document.activeElement;return !!e&&!e.matches(':disabled')&&!e.readOnly&&(e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&['text','search','url','email','tel'].includes(e.type)))})()";
+    bool EditActive {get{return editing==navigation;}}
+    async Task<bool> BeginText(){
+        editing=null;
+        ulong before=navigation;
+        if(await page.ExecuteScriptAsync(Editable)!="true" || before!=navigation) return false;
+        editing=before;
+        return true;
+    }
+    async Task<bool> CheckTextFocus(){
+        if(EditActive && await page.ExecuteScriptAsync(Editable)=="true" && EditActive)return true;
+        editing=null;
+        return false;
+    }
+    async Task DispatchKey(string key,int vk,bool shift){
+        var json=new JavaScriptSerializer();int modifiers=shift?8:0;
+        string text=vk==13?"\r":"";
+        await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",json.Serialize(new {
+            type=vk==13?"keyDown":"rawKeyDown",key=key,code=key,windowsVirtualKeyCode=vk,modifiers=modifiers,text=text
+        }));
+        await page.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",json.Serialize(new {
+            type="keyUp",key=key,code=key,windowsVirtualKeyCode=vk,modifiers=modifiers
+        }));
+    }
+    async Task<string> EditForm(string cmd){
+        if(!await CheckTextFocus())return "Field or page changed; input not sent";
+        if(cmd.StartsWith(FormText,StringComparison.Ordinal)){
+            string text=cmd.Substring(FormText.Length);
+            if(text.Length==0||text.Length>1024||text.Any(c=>c<' '||c>'~'))throw new ArgumentException();
+            // Text is JSON data for the browser input API, never JavaScript source.
+            await page.CallDevToolsProtocolMethodAsync("Input.insertText",new JavaScriptSerializer().Serialize(new {text=text}));
+        }else{
+            string[] parts=cmd.Substring(FormKey.Length).Split(' ');int vk,count,shift;
+            if(parts.Length!=3||!int.TryParse(parts[0],out vk)||!int.TryParse(parts[1],out count)||!int.TryParse(parts[2],out shift)
+                ||count<1||count>64||shift<0||shift>1||((vk==9||vk==13)&&count!=1))throw new ArgumentException();
+            string key;
+            switch(vk){
+                case 8:key="Backspace";break;
+                case 9:key="Tab";break;
+                case 13:key="Enter";break;
+                case 35:key="End";break;
+                case 36:key="Home";break;
+                case 37:key="ArrowLeft";break;
+                case 38:key="ArrowUp";break;
+                case 39:key="ArrowRight";break;
+                case 40:key="ArrowDown";break;
+                case 46:key="Delete";break;
+                default:throw new ArgumentException();
+            }
+            if(vk==13)await ObserveNavigation(()=>DispatchKey(key,vk,shift==1),true);
+            else for(int i=0;i<count;i++){
+                await DispatchKey(key,vk,shift==1);
+                if(i+1<count && !await CheckTextFocus())break;
+            }
+        }
+        await CheckTextFocus(); // Tab/Enter or a page handler may have moved focus.
+        return null;
     }
     PointF PagePoint(string[] parts,int count){
         int x,y;
@@ -123,18 +178,17 @@ internal sealed class PageHost:Form {
         },true);
     }
     async Task<string> Act(string cmd){
+        bool editOnClick=cmd.StartsWith(ClickEdit,StringComparison.Ordinal);
         if(cmd.StartsWith("open ",StringComparison.Ordinal)){
             string uri=cmd.Substring(5);if(!Allowed(uri))throw new ArgumentException();await Navigate(()=>page.Navigate(uri));
-        } else if(cmd.StartsWith("click ",StringComparison.Ordinal)){
-            await PageClick(cmd.Substring(6));
+        } else if(editOnClick || cmd.StartsWith("click ",StringComparison.Ordinal)){
+            editing=null;
+            ulong before=navigation;
+            await PageClick(cmd.Substring(editOnClick?ClickEdit.Length:6));
+            // Don't start editing on a new page, even if it autofocuses a field.
+            if(editOnClick && before==navigation)await BeginText();
         } else if(cmd.StartsWith("wheel ",StringComparison.Ordinal)){
             await Wheel(cmd.Substring(6));
-        } else if(cmd.StartsWith("insert ",StringComparison.Ordinal)){
-            bool same=editing.HasValue && editing.Value==navigation;editing=null;
-            if(!same || await page.ExecuteScriptAsync(Editable)!="true")return "Field or page changed; text not sent";
-            string value=cmd.Substring(7);if(value.Length>1024)throw new ArgumentException();
-            // Browser input API, not a script interpolated from what the user typed.
-            await page.CallDevToolsProtocolMethodAsync("Input.insertText",new JavaScriptSerializer().Serialize(new {text=value}));
         } else if(cmd.StartsWith("resize ",StringComparison.Ordinal)){
             var parts=cmd.Substring(7).Split('x'); int w,h;
             if(parts.Length!=2||!int.TryParse(parts[0],out w)||!int.TryParse(parts[1],out h)||w<1||h<1||w>4096||h>4096||(long)w*h>8294400)throw new ArgumentException();
@@ -144,11 +198,18 @@ internal sealed class PageHost:Form {
             case "forward": if(!page.CanGoForward)return "No forward history";await Navigate(page.GoForward);break;
             case "reload":await Navigate(page.Reload);break;
             case "down":case "up":await page.ExecuteScriptAsync("window.scrollBy({top:"+(cmd=="down"?"1":"-1")+"*innerHeight*0.7,behavior:'instant'})");break;
-            case "tab":await Tab();break;
+            case "tab":case "shift-tab":case "tab-edit":case "shift-tab-edit":{
+                ulong before=navigation;editing=null;
+                await DispatchKey("Tab",9,cmd.StartsWith("shift-",StringComparison.Ordinal));
+                if(before==navigation && cmd.EndsWith("-edit",StringComparison.Ordinal))await BeginText();
+                break;
+            }
             case "begin-text":
-                editing=null;
-                if(await page.ExecuteScriptAsync(Editable)!="true")return "Tab to a plain text field first";
-                editing=navigation;return "Insert: ";
+                return await BeginText()?null:"Tab to a plain text field first";
+            case "end-text":
+                bool wasEditing=EditActive;editing=null;
+                if(wasEditing)await page.ExecuteScriptAsync("(()=>{const e=document.activeElement;if(e instanceof HTMLElement)e.blur()})()");
+                break;
             case "next":
                 // A keyboard-only link picker, not a synthetic click or arbitrary JS interface.
                 string found=await page.ExecuteScriptAsync(@"(()=>{const a=Array.from(document.querySelectorAll('a[href]')).filter(x=>/^https?:$/.test(x.protocol)&&x.getClientRects().length);if(!a.length)return false;const e=a[(a.indexOf(document.activeElement)+1)%a.length];e.focus();e.scrollIntoView({block:'nearest'});return true})()");
@@ -166,40 +227,74 @@ internal sealed class PageHost:Form {
         }
         return null;
     }
-    // Fixed little-endian header + bounded UTF-8 status + PNG. Never print web
-    // content, logs, base64 or diagnostic text to the binary protocol stream.
-    void Send(string status,byte[] png,bool editable,bool notice){
+    // Decode only our own bounded WebView2 snapshot, not PNGs from the shell or network.
+    static byte[] CaptureRgb(MemoryStream png,Size size){
+        png.Position=0;
+        using(var image=Image.FromStream(png)){
+            if(image.Size!=size)throw new IOException("WebView2 snapshot size mismatch");
+            using(var bitmap=new Bitmap(size.Width,size.Height,PixelFormat.Format24bppRgb)){
+                using(var g=Graphics.FromImage(bitmap)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}
+                var bits=bitmap.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+                try{
+                    int row=size.Width*3;
+                    byte[] rgb=new byte[row*size.Height];
+                    for(int y=0;y<size.Height;y++)Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),rgb,y*row,row);
+                    for(int i=0;i<rgb.Length;i+=3){byte blue=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=blue;}
+                    return rgb;
+                }finally{bitmap.UnlockBits(bits);}
+            }
+        }
+    }
+    // Fixed little-endian header + bounded UTF-8 status + PNG (RBW7) or
+    // width/height and packed RGB (RBW8). Empty replies never carry dimensions.
+    void Send(string status,byte[] image,bool editable,bool notice,Size size=default(Size)){
         status=status??"";if(status.Length>1024)status=status.Substring(0,1024);
         byte[] text=Encoding.UTF8.GetBytes(status);
-        using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){w.Write(0x33574252u);w.Write(text.Length);w.Write(png.Length);w.Write((editable?1u:0u)|(notice?2u:0u));w.Write(text);w.Write(png);w.Flush();}
+        bool dimensions=rawRgb && image.Length!=0;
+        using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){
+            w.Write(rawRgb?0x38574252u:0x37574252u);w.Write(text.Length);w.Write(image.Length+(dimensions?8:0));
+            w.Write((editable?1u:0u)|(notice?2u:0u));w.Write(text);
+            if(dimensions){w.Write(size.Width);w.Write(size.Height);}
+            w.Write(image);w.Flush();
+        }
     }
     async Task Loop(){
         try{
             await Initialize();
+            bool editPending=false;
             for(;;){
                 string cmd=await Task.Run(()=>Console.ReadLine()); // stdin is the private Rust pipe
                 if(cmd==null||cmd=="quit")break;
                 try {
+                    if(cmd.StartsWith(FormText,StringComparison.Ordinal)||cmd.StartsWith(FormKey,StringComparison.Ordinal)){
+                        string editNote=await EditForm(cmd);
+                        // Don't capture a full viewport for each keystroke. The
+                        // next refresh coalesces paints from a burst of input.
+                        if(editNote==null)editPending=true;
+                        Send(editNote??page.Source,Empty,EditActive,editNote!=null);continue;
+                    }
                     bool refresh=cmd=="refresh";
                     string note=null;
                     if(refresh){
-                        bool due=watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000;
-                        if(!due){Send("",Empty,false,false);continue;}
+                        bool due=editPending || (watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000);
+                        if(!due){Send("",Empty,EditActive,false);continue;}
                     }else{
                         note=await Act(cmd);await Task.Delay(75); // snapshot, not a paint fence
                     }
                     // Clear BEFORE awaiting: a paint received during capture must survive.
-                    dirty=false;sinceCapture.Restart();
+                    dirty=false;editPending=false;sinceCapture.Restart();
                     using(var png=new MemoryStream()){
                         await page.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,png);
                         if(png.Length==0||png.Length>40*1024*1024)throw new IOException();
                         png.Position=0;
                         byte[] digest;using(var sha=SHA256.Create()){digest=sha.ComputeHash(png);}
-                        if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,false,false);continue;}
-                        Send(note??page.Source,png.ToArray(),cmd=="begin-text" && editing.HasValue,note!=null);
+                        if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,EditActive,false);continue;}
+                        var size=controller.Bounds.Size;
+                        byte[] image=rawRgb?CaptureRgb(png,size):png.ToArray();
+                        Send(note??page.Source,image,EditActive,note!=null,size);
                         lastDigest=digest;
                     }
-                }catch(Exception e){dirty=true;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
+                }catch(Exception e){dirty=true;editing=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
             }
             Result=0;
         }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}

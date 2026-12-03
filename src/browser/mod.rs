@@ -8,11 +8,12 @@ use crate::{
     input::Reader,
     size::{Pair, Sizes},
 };
-use engine::{Engine, png_size};
+use engine::{Capture, Engine, Frame};
 use keys::{Effect, State};
 use kitty_probe::{
     graphics::{self, Pixels, Placement, Replies},
     response::{Parser, Reply},
+    sixel,
 };
 use std::{
     collections::VecDeque,
@@ -21,14 +22,18 @@ use std::{
     time::{Duration, Instant},
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "kitty-probe browse [--vim] [http(s)://URL]
-Build with scripts/Build-Browser.ps1; run in a Rex pane. Default: offline HTML home.
-Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Esc to dismiss, Ctrl+C to quit.
+const HELP: &str = "kitty-probe browse [--graphics kitty|sixel] [--vim] [http(s)://URL]
+Build with scripts/Build-Browser.ps1. Default: Kitty (Rex), offline HTML home.
+Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
+Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
+Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
+Esc leaves the field without undoing edits; Enter and Tab behave as form keys.
 Vim shortcuts are off by default. Pass --vim to enable the single-letter commands:
   j/k scroll, n select next link, b/f history, r reload, v redraw, q quit
-  o enter a URL, i compose ASCII text in a focused field (Enter confirms, Esc cancels).
-Temporary profile; page changes refresh automatically (full PNG, not a video compositor).";
+  o enter a URL, i start typing in a focused field.
+Temporary profile; page changes refresh automatically (full frames, not a video compositor).";
 const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+const EDIT_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 fn bad(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -49,7 +54,7 @@ const SETTLE: Duration = Duration::from_millis(60);
 fn unsettled(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, reason)
 }
-// Rex's three CSI replies and the console viewport do not change atomically.
+// The terminal's three CSI replies and the console viewport do not change atomically.
 // Retry only transient samples. One deadline and one input budget cover all rounds.
 fn retry_geometry(
     end: Instant,
@@ -71,12 +76,35 @@ fn retry_geometry(
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Graphics {
+    #[default]
+    Kitty,
+    Sixel,
+}
+impl Graphics {
+    fn capture(self) -> Capture {
+        match self {
+            Self::Kitty => Capture::Png,
+            Self::Sixel => Capture::Rgb,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Geometry {
     grid: Pair,
     px: Pair,
 }
 impl Geometry {
+    fn capture_size(self, graphics: Graphics) -> Pair {
+        match graphics {
+            Graphics::Kitty => self.px,
+            // Windows Terminal reports Sixel virtual pixels, not physical pixels.
+            // The reserved cell row never becomes part of the WebView2 viewport.
+            Graphics::Sixel => (self.px.0, self.px.1 - self.px.1 / self.grid.1),
+        }
+    }
     fn page_point(self, cell: (i16, i16), origin: (i16, i16), bottom_line: bool) -> Option<Pair> {
         let col = u32::try_from(i32::from(cell.0) - i32::from(origin.0)).ok()?;
         let row = u32::try_from(i32::from(cell.1) - i32::from(origin.1)).ok()?;
@@ -93,21 +121,29 @@ impl Geometry {
             rows: Id::new(self.grid.1 - u32::from(bottom_line)).unwrap(),
         }
     }
-    fn measure(inp: Port, out: Port) -> io::Result<Self> {
+    fn measure(inp: Port, out: Port, graphics: Graphics) -> io::Result<Self> {
         let _vt = console::input_mode(inp, true)?;
         let r = Reader::start(false)?;
         let mut received = 0;
         retry_geometry(Instant::now() + GEOMETRY_TIMEOUT, |end| {
-            Self::sample(&r, out, end, &mut received)
+            Self::sample(&r, out, graphics, end, &mut received)
         })
     }
-    fn sample(r: &Reader, out: Port, end: Instant, received: &mut usize) -> io::Result<Self> {
+    fn sample(
+        r: &Reader,
+        out: Port,
+        mode: Graphics,
+        end: Instant,
+        received: &mut usize,
+    ) -> io::Result<Self> {
         let before = out.cells()?;
-        let id = fresh_id();
-        out.write(graphics::query(id).as_bytes())?;
+        let id = (mode == Graphics::Kitty).then(fresh_id);
+        if let Some(id) = id {
+            out.write(graphics::query(id).as_bytes())?;
+        }
         out.write(b"\x1b[14t\x1b[16t\x1b[18t")?;
-        let (mut parser, mut sz, mut ok) = (Parser::default(), Sizes::default(), false);
-        while !ok || !sz.complete() {
+        let (mut parser, mut sz, mut kitty_ok) = (Parser::default(), Sizes::default(), false);
+        while (id.is_some() && !kitty_ok) || !sz.complete() {
             let wait = end.saturating_duration_since(Instant::now());
             let packet = if wait.is_zero() {
                 None
@@ -116,8 +152,11 @@ impl Geometry {
             };
             let Some(packet) = packet else {
                 return Err(unsettled(format!(
-                    "incomplete Rex replies: graphics ACK={ok}, Win32={before:?}, Rex grid={:?} cell={:?} area={:?}",
-                    sz.grid, sz.cell, sz.area
+                    "incomplete {mode:?} viewport replies: Kitty ACK={:?}, Win32={before:?}, CSI grid={:?} cell={:?} area={:?}",
+                    id.map(|_| kitty_ok),
+                    sz.grid,
+                    sz.cell,
+                    sz.area
                 )));
             };
             *received += packet.len();
@@ -132,11 +171,11 @@ impl Geometry {
                             placement: None,
                             frame: None,
                             message,
-                        } if image == id => {
+                        } if Some(image) == id => {
                             if message != "OK" {
                                 return Err(bad("graphics query rejected"));
                             }
-                            ok = true;
+                            kitty_ok = true;
                         }
                         _ => sz.record(&reply),
                     }
@@ -157,7 +196,7 @@ impl Geometry {
             || grid.1 < 4
         {
             return Err(unsettled(format!(
-                "Win32 before={before:?} after={grid:?}, Rex grid={vt_grid:?} cell=({cw}, {ch}) area={area:?}; need matching geometry and at least 10x4 cells"
+                "Win32 before={before:?} after={grid:?}, CSI grid={vt_grid:?} cell=({cw}, {ch}) area={area:?}; need matching geometry and at least 10x4 cells"
             )));
         }
         let px = area;
@@ -193,15 +232,37 @@ fn click_point(pressed: &mut Option<Pair>, down: bool, hit: Option<Pair>) -> Opt
         pressed.take().filter(|p| Some(*p) == hit)
     }
 }
+fn edit_text(first: u8, repeat: u16, pending: &mut VecDeque<InputEvent>) -> String {
+    let mut cmd = String::from("form-text ");
+    const PREFIX_LEN: usize = "form-text ".len();
+    cmd.extend(std::iter::repeat_n(char::from(first), usize::from(repeat)));
+    // A burst is one edit; don't cross a Backspace, motion, click or other event.
+    while let Some(InputEvent::Key(k)) = pending.front().copied() {
+        let Some(ch) = keys::text_byte(k) else {
+            break;
+        };
+        let n = usize::from(k.repeat);
+        if cmd.len() - PREFIX_LEN + n > keys::TEXT_BURST {
+            break;
+        }
+        pending.pop_front();
+        cmd.extend(std::iter::repeat_n(char::from(ch), n));
+    }
+    cmd
+}
+
 struct Screen {
     out: Port,
+    graphics: Graphics,
     id: Id,
     has_image: bool,
     line_row: Option<u32>,
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.out.write(graphics::delete(self.id, None).as_bytes());
+        if self.graphics == Graphics::Kitty {
+            let _ = self.out.write(graphics::delete(self.id, None).as_bytes());
+        }
         let _ = self
             .out
             .write(b"\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l");
@@ -220,10 +281,27 @@ fn safe_text(s: &str, limit: usize) -> String {
         .collect()
 }
 impl Screen {
+    fn bottom_reserved(&self) -> bool {
+        self.graphics == Graphics::Sixel || self.line_row.is_some()
+    }
+    fn clear_image(&self) -> io::Result<()> {
+        match self.graphics {
+            Graphics::Kitty => self.out.write(graphics::delete(self.id, None).as_bytes()),
+            Graphics::Sixel => self.out.write(b"\x1b[2J"),
+        }
+    }
+    fn resize(&mut self, g: Geometry, engine: &mut Engine) -> io::Result<bool> {
+        if self.graphics == Graphics::Sixel {
+            self.clear_image()?; // A resized viewport may expose pixels from the old frame.
+            self.line_row = None;
+        }
+        let (w, h) = g.capture_size(self.graphics);
+        self.show(g, engine, &format!("resize {w}x{h}"))
+    }
     fn line(&mut self, g: Geometry, msg: &str) -> io::Result<()> {
         // Only a prompt or an operation notice temporarily covers the last row.
         // Crop the existing placement; don't reflow the page or retransmit it on each keystroke.
-        if self.line_row.is_none() && self.has_image {
+        if !self.bottom_reserved() && self.has_image {
             self.put_above_line(g)?;
         }
         self.line_row = Some(g.grid.1);
@@ -245,7 +323,7 @@ impl Screen {
     fn dismiss(&mut self, g: Geometry) -> io::Result<()> {
         if self.line_row.is_some() {
             self.erase_line()?;
-            if self.has_image {
+            if self.has_image && self.graphics == Graphics::Kitty {
                 self.out.write(b"\x1b[H")?;
                 self.out
                     .write(graphics::put(self.id, g.placement(false), Replies::Quiet).as_bytes())?;
@@ -268,14 +346,20 @@ impl Screen {
             .as_bytes(),
         )
     }
-    fn draw(&self, g: Geometry, png: &[u8]) -> io::Result<()> {
-        if png_size(png) != Some(g.px) {
-            return Err(bad("WebView2 capture size != measured viewport"));
+    fn draw(&self, g: Geometry, f: &Frame) -> io::Result<()> {
+        let (w, h) = g.capture_size(self.graphics);
+        if f.size != Some((w, h)) {
+            return Err(bad("WebView2 capture size != measured content viewport"));
+        }
+        if self.graphics == Graphics::Sixel {
+            let data = sixel::encode(w, h, &f.image)?;
+            self.out.write(b"\x1b[H")?;
+            return self.out.write(data.as_bytes());
         }
         self.out.write(b"\x1b[H")?;
         let placement = self.line_row.is_none().then(|| g.placement(false));
         graphics::transfer(
-            Pixels::Png(png),
+            Pixels::Png(&f.image),
             self.id,
             placement,
             Replies::Quiet,
@@ -286,76 +370,67 @@ impl Screen {
         }
         Ok(())
     }
-    fn refresh(&mut self, g: Geometry, engine: &mut Engine) -> io::Result<()> {
-        let f = engine.request("refresh")?;
-        // An empty refresh is a no-op, unlike an empty action reply. Don't clear
-        // the image, transient status, or edit session just because nothing changed.
-        if !f.png.is_empty() {
-            self.draw(g, &f.png)?;
+    fn update(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
+        let f = engine.request(cmd)?;
+        // Edits acknowledge focus before the next refresh. Empty frames on this
+        // path are intentional and don't replace the current page.
+        if !f.image.is_empty() {
+            self.draw(g, &f)?;
         } else if f.notice && self.line_row.is_none() {
             self.line(g, &f.status)?;
         }
-        Ok(())
+        Ok(f.edit_ready)
     }
     fn show(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
         let f = engine.request(cmd)?;
         self.erase_line()?;
-        if !f.png.is_empty() {
-            self.draw(g, &f.png)?;
+        if !f.image.is_empty() {
+            self.draw(g, &f)?;
         } else {
             // The engine may already have navigated. Do not leave a stale page
             // on screen under an error status.
-            self.out.write(graphics::delete(self.id, None).as_bytes())?;
+            self.clear_image()?;
         }
-        self.has_image = !f.png.is_empty();
+        self.has_image = !f.image.is_empty();
         if f.notice || !self.has_image {
             self.line(g, &f.status)?;
         }
         Ok(f.edit_ready)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Prompt {
-    Address,
-    Text,
-}
-impl Prompt {
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Address => "Open: ",
-            Self::Text => "Insert: ",
-        }
-    }
-    fn limit(self) -> usize {
-        match self {
-            Self::Address => 4096,
-            Self::Text => 1024,
-        }
-    }
-    fn display(self, s: &str, cols: u32) -> String {
-        let keep = (cols as usize).saturating_sub(self.prefix().len() + 1);
-        format!("{}{}", self.prefix(), &s[s.len().saturating_sub(keep)..])
-    }
+fn address_line(s: &str, cols: u32) -> String {
+    const PREFIX: &str = "Open: ";
+    let keep = (cols as usize).saturating_sub(PREFIX.len() + 1);
+    format!("{PREFIX}{}", &s[s.len().saturating_sub(keep)..])
 }
 struct BrowseOptions {
     url: String,
     vim: bool,
+    graphics: Graphics,
 }
 
 impl BrowseOptions {
-    fn parse(args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
-        let (mut vim, mut url) = (false, None);
-        for arg in args {
+    fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
+        let (mut vim, mut url, mut graphics) = (false, None, None);
+        while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--vim" if !vim => vim = true,
+                "--graphics" if graphics.is_none() => {
+                    graphics = Some(match args.next().as_deref() {
+                        Some("kitty") => Graphics::Kitty,
+                        Some("sixel") => Graphics::Sixel,
+                        _ => return Err(bad("--graphics expects kitty or sixel")),
+                    });
+                }
                 _ if url.is_none() && url_ok(&arg) => url = Some(arg),
-                _ => return Err(bad("expected [--vim] [http(s)://URL] (browse --help)")),
+                _ => return Err(bad("invalid arguments (browse --help)")),
             }
         }
         Ok(Some(Self {
             url: url.unwrap_or_else(|| HOME.into()),
             vim,
+            graphics: graphics.unwrap_or_default(),
         }))
     }
 }
@@ -371,10 +446,11 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     out.mode()?;
     let _out = console::output_mode(out)?;
     let _in = console::browser_input_mode(inp)?;
-    let mut g = Geometry::measure(inp, out)?;
-    let mut engine = Engine::start(g.px)?;
+    let mut g = Geometry::measure(inp, out, options.graphics)?;
+    let mut engine = Engine::start(g.capture_size(options.graphics), options.graphics.capture())?;
     let mut screen = Screen {
         out,
+        graphics: options.graphics,
         id: fresh_id(),
         has_image: false,
         line_row: None,
@@ -388,18 +464,26 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     loop {
         let viewport = out.viewport()?;
         if viewport.size != g.grid {
-            g = Geometry::measure(inp, out)?;
-            screen.show(g, &mut engine, &format!("resize {}x{}", g.px.0, g.px.1))?;
-            keyboard = State::Normal;
+            g = Geometry::measure(inp, out, options.graphics)?;
+            let editing = screen.resize(g, &mut engine)?;
+            if matches!(keyboard, State::Address(_)) {
+                keyboard = State::Normal;
+            }
+            keyboard.edit_reply(editing);
             pressed = None;
             continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
         if Instant::now() >= refresh_at {
             if screen.has_image {
-                screen.refresh(g, &mut engine)?;
+                keyboard.edit_reply(screen.update(g, &mut engine, "refresh")?);
             }
             // No catch-up queue if WebView2 or the terminal is slow.
-            refresh_at = Instant::now() + REFRESH_INTERVAL;
+            refresh_at = Instant::now()
+                + if keyboard == State::Editing {
+                    EDIT_REFRESH_INTERVAL
+                } else {
+                    REFRESH_INTERVAL
+                };
         }
         if pending.is_empty() {
             let wait = refresh_at.saturating_duration_since(Instant::now());
@@ -414,70 +498,99 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         if !matches!(event, InputEvent::LeftButton { .. }) {
             pressed = None;
         }
-        let (unit, repeat) = match event {
+        let key = match event {
             InputEvent::CancelClick => continue,
             InputEvent::LeftButton { cell, down } => {
-                let hit = if keyboard == State::Normal && screen.has_image {
-                    g.page_point(cell, viewport.origin, screen.line_row.is_some())
+                let hit = if matches!(keyboard, State::Normal | State::Editing) && screen.has_image
+                {
+                    g.page_point(cell, viewport.origin, screen.bottom_reserved())
                 } else {
                     None
                 };
                 if let Some((x, y)) = click_point(&mut pressed, down, hit) {
-                    screen.show(g, &mut engine, &format!("click {x} {y}"))?;
+                    let cmd = if options.vim && keyboard != State::Editing {
+                        "click"
+                    } else {
+                        "click-edit"
+                    };
+                    keyboard.edit_reply(screen.show(g, &mut engine, &format!("{cmd} {x} {y}"))?);
                 }
                 continue;
             }
-            InputEvent::Key(k, r) => (k, r),
+            InputEvent::Key(k) => k,
             InputEvent::Wheel { cell, delta } => {
                 let dy = wheel_delta(cell, delta, &mut pending);
-                if let Some((x, y)) = g.page_point(cell, viewport.origin, screen.line_row.is_some())
+                if let Some((x, y)) = g.page_point(cell, viewport.origin, screen.bottom_reserved())
                 {
-                    screen.show(g, &mut engine, &format!("wheel {x} {y} {dy}"))?;
-                    if let State::Draft(prompt, s) = &keyboard {
-                        // Scrolling the page must not commit or discard a draft.
-                        screen.line(g, &prompt.display(s, g.grid.0))?;
+                    keyboard.edit_reply(screen.show(
+                        g,
+                        &mut engine,
+                        &format!("wheel {x} {y} {dy}"),
+                    )?);
+                    if let State::Address(s) = &keyboard {
+                        screen.line(g, &address_line(s, g.grid.0))?;
                     }
                 }
                 continue;
             }
         };
-        let cmd = match keyboard.press(options.vim, unit, repeat) {
+        let cmd = match keyboard.press(options.vim, key) {
             Effect::Ignore => continue,
             Effect::Quit => break,
             Effect::Dismiss => {
                 screen.dismiss(g)?;
                 continue;
             }
-            Effect::ShowDraft => {
-                if let State::Draft(prompt, s) = &keyboard {
-                    screen.line(g, &prompt.display(s, g.grid.0))?;
+            Effect::ShowAddress => {
+                if let State::Address(s) = &keyboard {
+                    screen.line(g, &address_line(s, g.grid.0))?;
                 }
                 continue;
             }
-            Effect::BeginText => {
-                keyboard.text_reply(screen.show(g, &mut engine, "begin-text")?);
+            Effect::BeginText => "begin-text".into(),
+            Effect::EndText => "end-text".into(),
+            Effect::Text(ch, repeat) => {
+                let cmd = edit_text(ch, repeat, &mut pending);
+                keyboard.edit_reply(screen.update(g, &mut engine, &cmd)?);
+                refresh_at = refresh_at.min(Instant::now() + EDIT_REFRESH_INTERVAL);
                 continue;
             }
-            Effect::Submit(Prompt::Address, s) => {
+            Effect::EditKey {
+                code,
+                repeat,
+                shift,
+            } => {
+                let cmd = format!("form-key {code} {repeat} {}", u8::from(shift));
+                keyboard.edit_reply(screen.update(g, &mut engine, &cmd)?);
+                refresh_at = refresh_at.min(Instant::now() + EDIT_REFRESH_INTERVAL);
+                continue;
+            }
+            Effect::Focus(shift) => match (options.vim, shift) {
+                (false, false) => "tab-edit",
+                (false, true) => "shift-tab-edit",
+                (true, false) => "tab",
+                (true, true) => "shift-tab",
+            }
+            .into(),
+            Effect::Open(s) => {
                 if !url_ok(&s) {
                     screen.line(g, "Invalid HTTP(S) address")?;
                     continue;
                 }
                 format!("open {s}")
             }
-            Effect::Submit(Prompt::Text, s) => format!("insert {s}"),
             Effect::Command(cmd) => cmd.into(),
             Effect::Redraw => {
-                let next = Geometry::measure(inp, out)?;
-                if next == g {
-                    "paint".into()
-                } else {
+                let next = Geometry::measure(inp, out, options.graphics)?;
+                if next != g {
                     g = next;
-                    format!("resize {}x{}", g.px.0, g.px.1)
+                    keyboard.edit_reply(screen.resize(g, &mut engine)?);
+                    continue;
                 }
+                "paint".into()
             }
         };
-        screen.show(g, &mut engine, &cmd)?;
+        keyboard.edit_reply(screen.show(g, &mut engine, &cmd)?);
     }
     Ok(0)
 }
@@ -531,6 +644,24 @@ mod tests {
         assert_eq!(safe_text("a\x1b[H漢", 5), "a?[H?");
     }
     #[test]
+    fn graphics_backend_is_explicit() {
+        let parse = |args: &[&str]| BrowseOptions::parse(args.iter().map(|s| s.to_string()));
+        for (args, want) in [
+            (&[][..], Graphics::Kitty),
+            (&["--graphics", "kitty"], Graphics::Kitty),
+            (&["--graphics", "sixel", "--vim", HOME], Graphics::Sixel),
+        ] {
+            assert_eq!(parse(args).unwrap().unwrap().graphics, want);
+        }
+        for args in [
+            &["--graphics"][..],
+            &["--graphics", "auto"],
+            &["--graphics", "sixel", "--graphics", "kitty"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+    #[test]
     fn pointer_targets_only_content_relative_to_buffer_window() {
         let g = Geometry {
             grid: (80, 24),
@@ -565,11 +696,36 @@ mod tests {
         }
     }
     #[test]
+    fn printable_bursts_stop_at_edit_keys() {
+        let key = |unit, repeat| {
+            InputEvent::Key(console::KeyPress {
+                unit,
+                repeat,
+                ..console::KeyPress::default()
+            })
+        };
+        let backspace = key(8, 3);
+        let mut q = [key(113, 2), key(32, 1), backspace, key(97, 1)].into();
+        assert_eq!(edit_text(b'j', 1, &mut q), "form-text jqq ");
+        assert_eq!(q.front(), Some(&backspace));
+        let mut q = [key(120, 3)].into();
+        assert_eq!(
+            edit_text(b'q', 1023, &mut q).len(),
+            "form-text ".len() + 1023
+        );
+        assert_eq!(q.front(), Some(&key(120, 3)));
+    }
+
+    #[test]
     fn wheel_bursts_preserve_direction_cell_and_key_order() {
         let cell = (1, 4);
         let wheel = |cell, delta| InputEvent::Wheel { cell, delta };
         for fence in [
-            InputEvent::Key(113, 1),
+            InputEvent::Key(console::KeyPress {
+                unit: 113,
+                repeat: 1,
+                ..console::KeyPress::default()
+            }),
             InputEvent::LeftButton { cell, down: true },
             wheel(cell, 120),
             wheel((2, 4), -120),
@@ -624,7 +780,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("Win32 before=(64, 61)"));
-        assert!(err.to_string().contains("Rex grid=(80, 24)"));
+        assert!(err.to_string().contains("CSI grid=(80, 24)"));
     }
     #[test]
     fn normal_viewport_and_placement_fill_pane() {
@@ -634,7 +790,10 @@ mod tests {
             area: Some((800, 480)),
         };
         let g = Geometry::from_sizes((80, 24), (80, 24), s).unwrap();
-        assert_eq!(g.px, (800, 480));
+        assert_eq!(g.capture_size(Graphics::Kitty), (800, 480));
+        assert_eq!(g.capture_size(Graphics::Sixel), (800, 460));
+        assert_eq!(g.page_point((79, 22), (0, 0), true), Some((795, 450)));
+        assert_eq!(g.page_point((79, 23), (0, 0), true), None);
         assert_eq!(g.placement(false).rows.get(), 24);
         assert_eq!(g.placement(true).rows.get(), 23);
     }
