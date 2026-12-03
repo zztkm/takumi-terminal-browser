@@ -1,0 +1,115 @@
+//! One outstanding refresh at a time. Timings control requests, not presentation.
+use super::Graphics;
+use std::time::{Duration, Instant};
+
+const KITTY_IDLE: Duration = Duration::from_millis(100);
+const KITTY_ACTIVE: Duration = Duration::from_millis(33);
+const KITTY_GRACE: Duration = Duration::from_millis(200);
+const KITTY_EDIT_BURST: Duration = Duration::from_millis(16);
+const INPUT_WINDOW: Duration = Duration::from_millis(3);
+const SIXEL_IDLE: Duration = Duration::from_millis(200);
+const SIXEL_EDIT: Duration = Duration::from_millis(50);
+
+pub(super) struct RefreshClock {
+    graphics: Graphics,
+    pub next: Instant,
+    active_until: Instant,
+}
+impl RefreshClock {
+    pub fn new(graphics: Graphics, now: Instant) -> Self {
+        let idle = match graphics {
+            Graphics::Kitty => KITTY_IDLE,
+            Graphics::Sixel => SIXEL_IDLE,
+        };
+        Self {
+            graphics,
+            next: now + idle,
+            active_until: now,
+        }
+    }
+
+    pub fn edited(&mut self, now: Instant) {
+        let wait = match self.graphics {
+            Graphics::Kitty => KITTY_EDIT_BURST,
+            Graphics::Sixel => SIXEL_EDIT,
+        };
+        self.next = self.next.min(now + wait);
+    }
+
+    pub fn redrawn(&mut self, now: Instant, editing: bool) {
+        if self.graphics == Graphics::Kitty {
+            // A full redraw is already fresh. Re-evaluate the next animation
+            // on its own merits instead of keeping an overdue tick.
+            self.active_until = now;
+            self.next = now + if editing { KITTY_ACTIVE } else { KITTY_IDLE };
+        }
+    }
+
+    pub fn polled(&mut self, start: Instant, done: Instant, editing: bool, painted: bool) {
+        self.next = match self.graphics {
+            Graphics::Kitty => {
+                if painted {
+                    self.active_until = done + KITTY_GRACE;
+                }
+                let period = if editing || done < self.active_until {
+                    KITTY_ACTIVE
+                } else {
+                    KITTY_IDLE
+                };
+                // Count capture/send time in the period. When a frame overruns,
+                // skip missed ticks and allow another turn for console input.
+                (start + period).max(done + INPUT_WINDOW)
+            }
+            Graphics::Sixel => done + if editing { SIXEL_EDIT } else { SIXEL_IDLE },
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn kitty_paces_from_start_and_leaves_input_time_on_overrun() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        assert_eq!(c.next, t + ms(100));
+        c.polled(t + ms(100), t + ms(111), false, true);
+        assert_eq!(c.next, t + ms(133));
+        c.polled(t + ms(133), t + ms(189), false, true);
+        assert_eq!(c.next, t + ms(192));
+        c.polled(t + ms(192), t + ms(193), false, false);
+        assert_eq!(c.next, t + ms(225)); // One empty reply doesn't stop an animation burst.
+        c.polled(t + ms(400), t + ms(402), false, false);
+        assert_eq!(c.next, t + ms(500));
+    }
+
+    #[test]
+    fn kitty_form_edits_coalesce_without_delaying_an_earlier_poll() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.redrawn(t, true);
+        assert_eq!(c.next, t + ms(33));
+        c.edited(t + ms(2));
+        c.edited(t + ms(11));
+        assert_eq!(c.next, t + ms(18));
+        c.polled(c.next, t + ms(21), true, false);
+        assert_eq!(c.next, t + ms(51));
+    }
+
+    #[test]
+    fn sixel_keeps_its_post_capture_wait() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Sixel, t);
+        assert_eq!(c.next, t + ms(200));
+        c.polled(t + ms(200), t + ms(250), false, true);
+        assert_eq!(c.next, t + ms(450));
+        c.edited(t + ms(260));
+        assert_eq!(c.next, t + ms(310));
+        c.polled(c.next, t + ms(350), true, true);
+        assert_eq!(c.next, t + ms(400));
+    }
+}

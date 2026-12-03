@@ -17,6 +17,12 @@ const LIMIT: usize = 40 * 1024 * 1024;
 pub(super) enum Capture {
     Png,
     Rgb,
+    Damage,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Patch {
+    pub origin: (u32, u32),
+    pub size: (u32, u32),
 }
 pub(super) struct Frame {
     pub edit_ready: bool,
@@ -24,6 +30,7 @@ pub(super) struct Frame {
     pub notice: bool,
     pub image: Vec<u8>,
     pub size: Option<(u32, u32)>,
+    pub patch: Option<Patch>,
 }
 fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let mut header = [0; 16];
@@ -34,18 +41,41 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let magic = match capture {
         Capture::Png => b"RBW7",
         Capture::Rgb => b"RBW8",
+        Capture::Damage => b"RBW9",
     };
     if &header[..4] != magic {
         return Err(bad(
             "WebView2 host protocol mismatch; rebuild with scripts/Build-Browser.ps1",
         ));
     }
-    if flags > 3 || text > 4096 || n > LIMIT {
+    let delta = flags & 4 != 0;
+    if flags > 7 || delta && !matches!(capture, Capture::Damage) || text > 4096 || n > LIMIT {
         return Err(bad("invalid WebView2 frame header"));
     }
     let mut msg = vec![0; text];
     r.read_exact(&mut msg)?;
-    let (n, raw_size) = if matches!(capture, Capture::Rgb) && n != 0 {
+    let mut patch = None;
+    let (n, raw_size) = if delta {
+        if n <= 24 {
+            return Err(bad("missing WebView2 patch metadata or pixels"));
+        }
+        let mut metadata = [0; 24];
+        r.read_exact(&mut metadata)?;
+        let words = metadata.as_chunks::<4>().0;
+        let [w, h, x, y, pw, ph] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
+        if kitty_probe::sixel::rgb_len(w, h).is_none()
+            || x.checked_add(pw).is_none_or(|right| right > w)
+            || y.checked_add(ph).is_none_or(|bottom| bottom > h)
+            || kitty_probe::sixel::rgb_len(pw, ph).map(|n| n / 3 * 4) != Some(n - 24)
+        {
+            return Err(bad("invalid WebView2 patch dimensions or length"));
+        }
+        patch = Some(Patch {
+            origin: (x, y),
+            size: (pw, ph),
+        });
+        (n - 24, Some((w, h)))
+    } else if matches!(capture, Capture::Rgb) && n != 0 {
         if n < 8 {
             return Err(bad("missing WebView2 RGB dimensions"));
         }
@@ -62,16 +92,14 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     };
     let mut image = vec![0; n];
     r.read_exact(&mut image)?;
-    let size = match capture {
-        Capture::Png => png_size(&image),
-        Capture::Rgb => raw_size,
-    };
+    let size = raw_size.or_else(|| png_size(&image));
     Ok(Frame {
         edit_ready: flags & 1 != 0,
         notice: flags & 2 != 0,
         status: String::from_utf8_lossy(&msg).into_owned(),
         image,
         size,
+        patch,
     })
 }
 fn png_size(b: &[u8]) -> Option<(u32, u32)> {
@@ -106,6 +134,10 @@ impl Workspace {
         fs::write(
             home.join("live.html"),
             include_bytes!("../../browser/home/live.html"),
+        )?;
+        fs::write(
+            home.join("fps.html"),
+            include_bytes!("../../browser/home/fps.html"),
         )?;
         Ok(dir)
     }
@@ -156,8 +188,14 @@ impl Engine {
             .arg(&dir.0)
             .arg(w.to_string())
             .arg(h.to_string());
-        if matches!(capture, Capture::Rgb) {
-            cmd.arg("rgb");
+        match capture {
+            Capture::Png => (),
+            Capture::Rgb => {
+                cmd.arg("rgb");
+            }
+            Capture::Damage => {
+                cmd.arg("damage");
+            }
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut pipe = child.stdout.take().unwrap();
@@ -428,6 +466,115 @@ mod tests {
         assert!(!path.exists());
         Ok(())
     }
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_damage_refresh() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (320, 200), Capture::Damage)?;
+        let home = e._dir.0.join("home");
+        let signal = home.join("damage-signal.txt");
+        fs::write(&signal, "0")?;
+        fs::write(
+            home.join("damage.html"),
+            r#"<!doctype html><style>body{margin:0}canvas{display:block}</style>
+            <canvas width=320 height=200></canvas><script>
+            const c=document.querySelector('canvas').getContext('2d');
+            async function check(){
+                const n=await (await fetch('damage-signal.txt',{cache:'no-store'})).text();
+                c.fillStyle=n==='1'?'#123456':n==='2'?'#045680':n==='3'?'#ab3401':'#ffffff';
+                if(n==='2')c.fillRect(0,0,320,200);
+                else c.fillRect(10,20,6,5);
+                setTimeout(check,80);
+            }check()</script>"#,
+        )?;
+        let opened = e.request("open https://rex-browser.invalid/damage.html")?;
+        assert_eq!(opened.size, Some((320, 200)));
+        assert!(opened.patch.is_none());
+        let change = |e: &mut Engine, step| -> io::Result<Frame> {
+            fs::write(&signal, step)?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                thread::sleep(Duration::from_millis(200));
+                let frame = e.request("refresh")?;
+                assert!(!frame.notice, "{}", frame.status);
+                if !frame.image.is_empty() {
+                    return Ok(frame);
+                }
+                assert!(Instant::now() < deadline, "no canvas update");
+            }
+        };
+        for (step, rgba) in [
+            ("1", [0x12, 0x34, 0x56, 0xff]),
+            ("3", [0xab, 0x34, 0x01, 0xff]),
+        ] {
+            if step == "3" {
+                let full = change(&mut e, "2")?;
+                assert_eq!(full.size, Some((320, 200)));
+                assert_eq!(png_size(&full.image), full.size);
+                assert!(full.patch.is_none());
+            }
+            let f = change(&mut e, step)?;
+            assert_eq!(f.size, Some((320, 200)));
+            assert_eq!(
+                f.patch,
+                Some(Patch {
+                    origin: (10, 20),
+                    size: (6, 5)
+                })
+            );
+            assert_eq!(f.image, rgba.repeat(30));
+        }
+        assert!(e.request("refresh")?.image.is_empty());
+        let resized = e.request("resize 319x201")?;
+        assert_eq!(resized.size, Some((319, 201)));
+        assert!(resized.patch.is_none());
+        let f = change(&mut e, "1")?;
+        assert_eq!(f.size, resized.size);
+        assert_eq!(
+            f.patch,
+            Some(Patch {
+                origin: (10, 20),
+                size: (6, 5)
+            })
+        );
+        assert_eq!(f.image, [0x12, 0x34, 0x56, 0xff].repeat(30));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_patch_frames() {
+        let make = |metadata: [u32; 6], bytes: &[u8]| {
+            let mut b = b"RBW9".to_vec();
+            b.extend(0_u32.to_le_bytes());
+            b.extend(((24 + bytes.len()) as u32).to_le_bytes());
+            b.extend(4_u32.to_le_bytes());
+            b.extend(metadata.into_iter().flat_map(u32::to_le_bytes));
+            b.extend(bytes);
+            b
+        };
+        let payload = [0x12, 0x34, 0x56, 0xff];
+        let packet = make([800, 500, 799, 499, 1, 1], &payload);
+        let f = read_frame(&mut packet.as_slice(), Capture::Damage).unwrap();
+        assert_eq!(f.size, Some((800, 500)));
+        assert_eq!(
+            f.patch,
+            Some(Patch {
+                origin: (799, 499),
+                size: (1, 1)
+            })
+        );
+        assert_eq!(f.image, payload);
+        assert!(read_frame(&mut packet.as_slice(), Capture::Png).is_err());
+        for bad in [
+            make([800, 500, 799, 499, 0, 1], &payload),
+            make([800, 500, 800, 499, 1, 1], &payload),
+            make([800, 500, u32::MAX, 0, 1, 1], &payload),
+            make([800, 500, 799, 499, 1, 1], &payload[..3]),
+            make([4096, 4096, 0, 0, 1, 1], &payload),
+        ] {
+            assert!(read_frame(&mut bad.as_slice(), Capture::Damage).is_err());
+        }
+    }
+
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_rgb_snapshot() -> io::Result<()> {

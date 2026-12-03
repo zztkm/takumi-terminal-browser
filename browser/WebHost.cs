@@ -20,7 +20,7 @@ internal static class WebHost {
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [STAThread] static int Main(string[] args) {
         try {
-            if((args.Length!=3 && !(args.Length==4 && args[3]=="rgb")) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
+            if((args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage"))) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
             string[] paths=File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"webview2.paths"));
             if(paths.Length!=2 || !Path.IsPathRooted(paths[0]) || !Path.IsPathRooted(paths[1])) return 2;
             Assembly core=Assembly.LoadFrom(paths[0]);
@@ -33,12 +33,15 @@ internal static class WebHost {
         CoreWebView2Environment.SetLoaderDllFolderPath(native);
         var size=new Size(int.Parse(args[1]),int.Parse(args[2]));
         if(size.Width<1||size.Height<1||size.Width>4096||size.Height>4096||(long)size.Width*size.Height>8294400)return 2;
-        using(var host=new PageHost(args[0],size,args.Length==4)){Application.Run(host);return host.Result;}
+        using(var host=new PageHost(args[0],size,args.Length==4?args[3]:"png")){Application.Run(host);return host.Result;}
     }
 }
 
 internal sealed class PageHost:Form {
-    readonly string root; readonly Size pixels; readonly bool rawRgb;
+    readonly string root; readonly Size pixels; readonly bool rawRgb, damage;
+    bool fastPng=true;
+    const int MaxPng=40*1024*1024, MaxScreenshotJson=(MaxPng+2)/3*4+256;
+    readonly JavaScriptSerializer screenshotJson=new JavaScriptSerializer(){MaxJsonLength=MaxScreenshotJson};
     readonly Stream stdout=Console.OpenStandardOutput();
     CoreWebView2Controller controller; CoreWebView2 page;
     public int Result=1;
@@ -50,9 +53,12 @@ internal sealed class PageHost:Form {
     static readonly byte[] Empty=new byte[0];
     readonly Stopwatch sinceCapture=Stopwatch.StartNew();
     byte[] lastDigest;
+    int[] lastPixels, scratchPixels;
+    Size lastSize;
+    ulong lastNavigation;
     protected override bool ShowWithoutActivation {get{return true;}}
-    public PageHost(string root,Size pixels,bool rawRgb){
-        this.root=root;this.pixels=pixels;this.rawRgb=rawRgb;
+    public PageHost(string root,Size pixels,string format){
+        this.root=root;this.pixels=pixels;rawRgb=format=="rgb";damage=format=="damage";
         FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
         AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
         Shown+=async delegate{await Loop();};
@@ -245,18 +251,99 @@ internal sealed class PageHost:Form {
             }
         }
     }
-    // Fixed little-endian header + bounded UTF-8 status + PNG (RBW7) or
-    // width/height and packed RGB (RBW8). Empty replies never carry dimensions.
-    void Send(string status,byte[] image,bool editable,bool notice,Size size=default(Size)){
+    static void ReadArgb(MemoryStream png,Size size,int[] pixels){
+        png.Position=0;
+        using(var bitmap=(Bitmap)Image.FromStream(png)){
+            if(bitmap.Size!=size)throw new IOException("WebView2 snapshot size mismatch");
+            var bits=bitmap.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+            try{
+                int w=size.Width;
+                if(bits.Stride==w*4)Marshal.Copy(bits.Scan0,pixels,0,pixels.Length);
+                else for(int y=0;y<size.Height;y++)Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),pixels,y*w,w);
+            }finally{bitmap.UnlockBits(bits);}
+        }
+    }
+    static Rectangle Changed(int[] old,int[] next,Size size){
+        int w=size.Width,minX=w,minY=size.Height,maxX=-1,maxY=-1;
+        for(int y=0,i=0;y<size.Height;y++)for(int x=0;x<w;x++,i++){
+            if(old[i]==next[i])continue;
+            minX=Math.Min(minX,x);maxX=Math.Max(maxX,x);minY=Math.Min(minY,y);maxY=y;
+        }
+        return maxX<0?Rectangle.Empty:Rectangle.FromLTRB(minX,minY,maxX+1,maxY+1);
+    }
+    static byte[] PatchRgba(int[] pixels,int width,Rectangle rect){
+        var rgba=new byte[rect.Width*rect.Height*4];
+        for(int y=rect.Top,i=0;y<rect.Bottom;y++)for(int x=rect.Left;x<rect.Right;x++){
+            int argb=pixels[y*width+x];
+            rgba[i++]=(byte)(argb>>16);rgba[i++]=(byte)(argb>>8);rgba[i++]=(byte)argb;rgba[i++]=(byte)(argb>>24);
+        }
+        return rgba;
+    }
+    // Header + UTF-8 status + PNG (RBW7), size and RGB (RBW8), or PNG/RGBA
+    // patch (RBW9). Patch metadata is canvas size followed by x,y,w,h.
+    void Send(string status,byte[] image,bool editable,bool notice,Size size=default(Size),Rectangle patch=default(Rectangle)){
         status=status??"";if(status.Length>1024)status=status.Substring(0,1024);
         byte[] text=Encoding.UTF8.GetBytes(status);
-        bool dimensions=rawRgb && image.Length!=0;
+        bool delta=!patch.IsEmpty;
+        int metadata=delta?24:rawRgb && image.Length!=0?8:0;
         using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){
-            w.Write(rawRgb?0x38574252u:0x37574252u);w.Write(text.Length);w.Write(image.Length+(dimensions?8:0));
-            w.Write((editable?1u:0u)|(notice?2u:0u));w.Write(text);
-            if(dimensions){w.Write(size.Width);w.Write(size.Height);}
+            w.Write(damage?0x39574252u:rawRgb?0x38574252u:0x37574252u);w.Write(text.Length);w.Write(image.Length+metadata);
+            w.Write((editable?1u:0u)|(notice?2u:0u)|(delta?4u:0u));w.Write(text);
+            if(metadata!=0){w.Write(size.Width);w.Write(size.Height);}
+            if(delta){w.Write(patch.X);w.Write(patch.Y);w.Write(patch.Width);w.Write(patch.Height);}
             w.Write(image);w.Flush();
         }
+    }
+    void SendSnapshot(string status,MemoryStream png,Size size,bool refresh,bool notice){
+        if(!damage){Send(status,rawRgb?CaptureRgb(png,size):png.ToArray(),EditActive,notice,size);return;}
+        bool canPatch=refresh && lastPixels!=null && lastSize==size && lastNavigation==navigation;
+        int count=size.Width*size.Height;
+        if(scratchPixels==null || scratchPixels.Length!=count)scratchPixels=new int[count];
+        ReadArgb(png,size,scratchPixels);
+        var rect=canPatch?Changed(lastPixels,scratchPixels,size):Rectangle.Empty;
+        int area=rect.Width*rect.Height;
+        if(canPatch && rect.IsEmpty)Send("",Empty,EditActive,false);
+        // Compare with the *compressed* PNG, not the raw viewport. Allow for extra APC metadata.
+        else if(canPatch && area<=count/4 && area*4+128<png.Length)
+            Send(status,PatchRgba(scratchPixels,size.Width,rect),EditActive,notice,size,rect);
+        else Send(status,png.ToArray(),EditActive,notice,size);
+        var previous=lastPixels;lastPixels=scratchPixels;scratchPixels=previous;
+        lastSize=size;lastNavigation=navigation;
+    }
+    sealed class DevToolsPng {public string data {get;set;}}
+    static int BigEndian(byte[] b,int i){return (b[i]<<24)|(b[i+1]<<16)|(b[i+2]<<8)|b[i+3];}
+    static void ObserveLateFault(Task task){task.ContinueWith(t=>t.Exception,TaskContinuationOptions.OnlyOnFaulted);}
+    async Task<MemoryStream> CapturePng(Size size,bool refresh){
+        // A faster lossless encoder is worthwhile here: the common reply is a
+        // tiny raw patch, not the larger fast-encoded PNG. Explicit operations
+        // and the full-frame/Sixel backends keep the existing snapshot API.
+        if(damage && refresh && fastPng){
+            try{
+                var pending=page.CallDevToolsProtocolMethodAsync("Page.captureScreenshot",
+                    "{\"format\":\"png\",\"optimizeForSpeed\":true,\"fromSurface\":true,\"captureBeyondViewport\":false}");
+                if(await Task.WhenAny(pending,Task.Delay(750))!=pending){
+                    // The CDP request isn't cancellable; ignore any late answer.
+                    ObserveLateFault(pending);
+                    throw new TimeoutException();
+                }
+                string response=await pending;
+                if(String.IsNullOrEmpty(response)||response.Length>MaxScreenshotJson)throw new IOException();
+                var snapshot=screenshotJson.Deserialize<DevToolsPng>(response);
+                if(snapshot==null||String.IsNullOrEmpty(snapshot.data))throw new IOException();
+                byte[] bytes=Convert.FromBase64String(snapshot.data);
+                if(bytes.Length<24||bytes.Length>MaxPng||BigEndian(bytes,0)!=unchecked((int)0x89504E47u)
+                    ||BigEndian(bytes,4)!=0x0D0A1A0A||BigEndian(bytes,8)!=13||BigEndian(bytes,12)!=0x49484452
+                    ||BigEndian(bytes,16)!=size.Width||BigEndian(bytes,20)!=size.Height)throw new IOException();
+                return new MemoryStream(bytes,false);
+            }catch(Exception e){
+                if(!(e is IOException||e is InvalidOperationException||e is ArgumentException||e is FormatException||e is COMException||e is TimeoutException))throw;
+                fastPng=false;
+                Console.Error.WriteLine("WebView2 fast PNG unavailable ("+e.GetType().Name+"); using CapturePreviewAsync");
+            }
+        }
+        var png=new MemoryStream();
+        try{await page.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,png);return png;}
+        catch{png.Dispose();throw;}
     }
     async Task Loop(){
         try{
@@ -283,18 +370,17 @@ internal sealed class PageHost:Form {
                     }
                     // Clear BEFORE awaiting: a paint received during capture must survive.
                     dirty=false;editPending=false;sinceCapture.Restart();
-                    using(var png=new MemoryStream()){
-                        await page.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,png);
-                        if(png.Length==0||png.Length>40*1024*1024)throw new IOException();
+                    ulong before=navigation;
+                    Size size=controller.Bounds.Size;
+                    using(var png=await CapturePng(size,refresh)){
+                        if(png.Length==0||png.Length>MaxPng)throw new IOException();
                         png.Position=0;
                         byte[] digest;using(var sha=SHA256.Create()){digest=sha.ComputeHash(png);}
                         if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,EditActive,false);continue;}
-                        var size=controller.Bounds.Size;
-                        byte[] image=rawRgb?CaptureRgb(png,size):png.ToArray();
-                        Send(note??page.Source,image,EditActive,note!=null,size);
+                        SendSnapshot(note??page.Source,png,size,refresh && before==navigation,note!=null);
                         lastDigest=digest;
                     }
-                }catch(Exception e){dirty=true;editing=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
+                }catch(Exception e){dirty=true;editing=null;lastPixels=null;lastDigest=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
             }
             Result=0;
         }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}

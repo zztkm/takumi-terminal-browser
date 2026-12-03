@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><title>局所更新 FPS テスト</title>
+<style>
+  html { background: #145580; color: white; font: 125% system-ui }
+  main { margin: 2rem }
+  canvas { display: block; image-rendering: pixelated }
+  input { caret-color: transparent }
+</style>
+<main>
+  <h1>局所更新 FPS テスト</h1>
+  <p>画面の小さなカウンターだけを毎フレーム更新します。</p>
+  <canvas width="32" height="16" aria-label="計測用カウンター"></canvas>
+  <p>フォーム編集中の更新周期を測るときは、この欄にフォーカスしてください。
+     <input aria-label="計測用フォーカス" value="focus only"></p>
+</main>
+<script>
+  const c = document.querySelector('canvas').getContext('2d', {alpha: false});
+  const field = document.querySelector('input');
+  let counter = 0;
+  function tile(i, color) {
+    c.fillStyle = color;
+    c.fillRect(i * 8, 0, 8, 16);
+  }
+  function encode(n) {
+    const ch = shift => 16 + 14 * ((n >> shift) & 15);
+    return `rgb(${ch(0)},${ch(4)},${ch(8)})`;
+  }
+  function draw() {
+    tile(0, '#fb0dc1');
+    tile(1, encode(counter));
+    tile(2, encode(counter ^ 0xa5b));
+    tile(3, document.activeElement === field ? '#f10dbd' : '#0df1c1');
+    counter = (counter + 1) & 0xfff;
+    requestAnimationFrame(draw);
+  }
+  draw();
+</script></html>

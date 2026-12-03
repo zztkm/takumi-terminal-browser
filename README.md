@@ -18,7 +18,7 @@ Rex または Windows Terminal の専用ペインで、リポジトリのルー�
 .\target\release\kitty-probe.exe browse --graphics sixel  # Windows Terminal
 ```
 
-同梱の HTML が開きます。リンクは左クリック、スクロールはホイール、終了は `Ctrl+C` です。通常モードではテキスト欄をクリックすると直接入力でき、Backspace や矢印キーも使えます。Vim 風の単キー操作（`j/k`、`o`、`q` など）は既定では無効です。使う場合だけ `kitty-probe browse --vim` で起動してください。WebView2 Runtime と既存の x64 SDK が必要です。ページが描き変われば、操作しなくてもペインを更新します。`kitty-probe browse https://rex-browser.invalid/live.html` は背景が 2 秒ごとに変わるオフラインの確認ページです。変更時は全体を転送し（Kitty は PNG、Sixel は減色した画像）、上記のリング転送は使いません。[前提・実画面・確認した操作](docs/browser.md)
+同梱の HTML が開きます。リンクは左クリック、スクロールはホイール、終了は `Ctrl+C` です。通常モードではテキスト欄をクリックすると直接入力でき、Backspace や矢印キーも使えます。Vim 風の単キー操作（`j/k`、`o`、`q` など）は既定では無効です。使う場合だけ `kitty-probe browse --vim` で起動してください。WebView2 Runtime と既存の x64 SDK が必要です。ページが描き変われば、操作しなくてもペインを更新します。`kitty-probe browse https://rex-browser.invalid/live.html` は背景が 2 秒ごとに変わるオフラインの確認ページです。既定では変更時に全体を転送し（Kitty は PNG、Sixel は減色した画像）、リング転送は使いません。Rex では `--kitty-damage` で[部分更新の試験実装](docs/browser.md#rex-での部分更新試験)を有効にできます。[前提・実画面・確認した操作](docs/browser.md)
 
 ## 検証器のビルド
 
