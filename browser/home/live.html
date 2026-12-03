@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><title>自動再描画テスト</title>
+<style>
+  html { background: #145580; color: white; font: 150% system-ui; padding: 5vw }
+  html.green { background: #167347 }
+</style>
+<h1>自動再描画テスト</h1>
+<p>何も操作せずに待ってください。2 秒ごとに背景色と更新回数が変わります。</p>
+<p>更新回数: <output>0</output></p>
+<script>
+  let count = 0;
+  setInterval(() => {
+    document.documentElement.classList.toggle('green');
+    document.querySelector('output').textContent = ++count;
+  }, 2000);
+</script></html>

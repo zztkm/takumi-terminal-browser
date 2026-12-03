@@ -3,6 +3,7 @@ use super::bad;
 use std::{
     env, fs,
     io::{self, Read, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
@@ -10,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
 pub(super) struct Frame {
     pub edit_ready: bool,
@@ -23,7 +25,12 @@ fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
     let text = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     let n = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
-    if flags > 3 || &header[..4] != b"RBW2" || text > 4096 || n > LIMIT {
+    if &header[..4] != b"RBW3" {
+        return Err(bad(
+            "WebView2 host protocol mismatch; rebuild with scripts/Build-Browser.ps1",
+        ));
+    }
+    if flags > 3 || text > 4096 || n > LIMIT {
         return Err(bad("invalid WebView2 frame header"));
     }
     let mut msg = vec![0; text];
@@ -65,6 +72,10 @@ impl Workspace {
         fs::write(
             home.join("reader.html"),
             include_bytes!("../../browser/home/reader.html"),
+        )?;
+        fs::write(
+            home.join("live.html"),
+            include_bytes!("../../browser/home/live.html"),
         )?;
         Ok(dir)
     }
@@ -109,7 +120,9 @@ impl Engine {
                 cmd.env_remove(k);
             }
         }
+        // This host speaks over pipes; it never needs a terminal of its own.
         let mut child = cmd
+            .creation_flags(CREATE_NO_WINDOW)
             .arg(&dir.0)
             .arg(w.to_string())
             .arg(h.to_string())
@@ -174,6 +187,47 @@ mod tests {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("target/release/terminal-browser-host.exe")
             })
+    }
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_idle_canvas_refresh() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (320, 200))?;
+        let home = e._dir.0.join("home");
+        // Gate the one canvas paint until *after* we have the first PNG. No DOM
+        // mutation, navigation, input command or manual "paint" makes it visible.
+        fs::write(home.join("signal.txt"), "wait")?;
+        fs::write(
+            home.join("canvas.html"),
+            r#"<!doctype html><canvas></canvas><script>
+            async function check() {
+                if (await (await fetch('signal.txt',{cache:'no-store'})).text() === 'go') {
+                    const c=document.querySelector('canvas').getContext('2d');
+                    c.fillStyle='red'; c.fillRect(0,0,200,100);
+                } else setTimeout(check,100);
+            } check();</script>"#,
+        )?;
+        let initial = e.request("open https://rex-browser.invalid/canvas.html")?;
+        assert_eq!(png_size(&initial.png), Some((320, 200)));
+        let idle = e.request("refresh")?;
+        assert!(!idle.notice && idle.png.is_empty());
+        fs::write(home.join("signal.txt"), "go")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            let f = e.request("refresh")?;
+            assert!(!f.notice, "{}", f.status);
+            if !f.png.is_empty() {
+                assert_eq!(png_size(&f.png), Some((320, 200)));
+                assert_ne!(initial.png, f.png);
+                break;
+            }
+            assert!(Instant::now() < end, "no autonomous canvas update");
+        }
+        // Once the change was sent, subsequent checks don't retransmit the page.
+        thread::sleep(Duration::from_millis(300));
+        let settled = e.request("refresh")?;
+        assert!(!settled.notice && settled.png.is_empty());
+        Ok(())
     }
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
@@ -270,12 +324,12 @@ mod tests {
     }
     #[test]
     fn bounded_frames() {
-        let mut b = b"RBW2\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
+        let mut b = b"RBW3\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
         let f = read_frame(&mut b).unwrap();
         assert_eq!(f.status, "url");
         assert_eq!(f.png, b"xy");
-        assert!(read_frame(&mut b"RBW2\0\0\0\0\xff\xff\xff\xff\0\0\0\0".as_slice()).is_err());
-        assert!(read_frame(&mut b"RBW1".as_slice()).is_err());
+        assert!(read_frame(&mut b"RBW3\0\0\0\0\xff\xff\xff\xff\0\0\0\0".as_slice()).is_err());
+        assert!(read_frame(&mut b"RBW2\0\0\0\0\0\0\0\0\0\0\0\0".as_slice()).is_err());
         assert_eq!(
             png_size(include_bytes!("../../fixtures/tiles.png")),
             Some((8, 8))

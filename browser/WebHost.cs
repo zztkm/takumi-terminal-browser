@@ -1,9 +1,12 @@
 // Optional x64 WebView2 bridge. Rust owns the terminal; this STA owns the HWND,
 // the live document and the WebView2 message pump. No debugging TCP endpoint.
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -39,6 +42,13 @@ internal sealed class PageHost:Form {
     CoreWebView2Controller controller; CoreWebView2 page;
     public int Result=1;
     ulong navigation; ulong? editing;
+    // The event callbacks and command loop run on the same STA. Coalesce changes
+    // here, never queue a frame per notification or write unsolicited pipe data.
+    CoreWebView2DevToolsProtocolEventReceiver paints,layers;
+    bool dirty=true,watching;
+    static readonly byte[] Empty=new byte[0];
+    readonly Stopwatch sinceCapture=Stopwatch.StartNew();
+    byte[] lastDigest;
     protected override bool ShowWithoutActivation {get{return true;}}
     public PageHost(string root,Size pixels){
         this.root=root;this.pixels=pixels;
@@ -63,6 +73,14 @@ internal sealed class PageHost:Form {
         page.DownloadStarting+=(s,e)=>{e.Cancel=true;e.Handled=true;};
         page.ServerCertificateErrorDetected+=(s,e)=>{e.Action=CoreWebView2ServerCertificateErrorAction.Cancel;};
         page.SetVirtualHostNameToFolderMapping("rex-browser.invalid",Path.Combine(root,"home"),CoreWebView2HostResourceAccessKind.Deny);
+        try{
+            paints=page.GetDevToolsProtocolEventReceiver("LayerTree.layerPainted");
+            layers=page.GetDevToolsProtocolEventReceiver("LayerTree.layerTreeDidChange");
+            paints.DevToolsProtocolEventReceived+=(s,e)=>{dirty=true;};
+            layers.DevToolsProtocolEventReceived+=(s,e)=>{dirty=true;};
+            await page.CallDevToolsProtocolMethodAsync("LayerTree.enable","{}");
+            watching=true;
+        }catch(Exception e){Console.Error.WriteLine("WebView2 paint notifications unavailable ("+e.GetType().Name+"); sampling once per second");}
     }
     // Start observing before issuing the request. Redirects retain the same navigation ID.
     Task Navigate(Action action){return ObserveNavigation(()=>{action();return Task.FromResult(0);},false);}
@@ -153,7 +171,7 @@ internal sealed class PageHost:Form {
     void Send(string status,byte[] png,bool editable,bool notice){
         status=status??"";if(status.Length>1024)status=status.Substring(0,1024);
         byte[] text=Encoding.UTF8.GetBytes(status);
-        using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){w.Write(0x32574252u);w.Write(text.Length);w.Write(png.Length);w.Write((editable?1u:0u)|(notice?2u:0u));w.Write(text);w.Write(png);w.Flush();}
+        using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){w.Write(0x33574252u);w.Write(text.Length);w.Write(png.Length);w.Write((editable?1u:0u)|(notice?2u:0u));w.Write(text);w.Write(png);w.Flush();}
     }
     async Task Loop(){
         try{
@@ -162,13 +180,26 @@ internal sealed class PageHost:Form {
                 string cmd=await Task.Run(()=>Console.ReadLine()); // stdin is the private Rust pipe
                 if(cmd==null||cmd=="quit")break;
                 try {
-                    string note=await Act(cmd);await Task.Delay(75); // snapshot, not a paint fence
+                    bool refresh=cmd=="refresh";
+                    string note=null;
+                    if(refresh){
+                        bool due=watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000;
+                        if(!due){Send("",Empty,false,false);continue;}
+                    }else{
+                        note=await Act(cmd);await Task.Delay(75); // snapshot, not a paint fence
+                    }
+                    // Clear BEFORE awaiting: a paint received during capture must survive.
+                    dirty=false;sinceCapture.Restart();
                     using(var png=new MemoryStream()){
                         await page.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,png);
                         if(png.Length==0||png.Length>40*1024*1024)throw new IOException();
+                        png.Position=0;
+                        byte[] digest;using(var sha=SHA256.Create()){digest=sha.ComputeHash(png);}
+                        if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,false,false);continue;}
                         Send(note??page.Source,png.ToArray(),cmd=="begin-text" && editing.HasValue,note!=null);
+                        lastDigest=digest;
                     }
-                }catch(Exception e){Send("Operation failed: "+e.GetType().Name,new byte[0],false,true);}
+                }catch(Exception e){dirty=true;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
             }
             Result=0;
         }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}

@@ -15,7 +15,7 @@ Windows 版 Rex の専用ペインで、リポジトリのルートから実行�
 .\target\release\kitty-probe.exe browse
 ```
 
-同梱の HTML が開きます。リンクは左クリック、スクロールはホイール、終了は `Ctrl+C` です。Vim 風の単キー操作（`j/k`、`o`、`q` など）は既定では無効です。使う場合だけ `kitty-probe browse --vim` で起動してください。WebView2 Runtime と既存の x64 SDK が必要です。操作時に PNG を再取得する最初の試作で、上記のリング転送はまだブラウザに接続していません。[前提・実画面・確認した操作](docs/browser.md)
+同梱の HTML が開きます。リンクは左クリック、スクロールはホイール、終了は `Ctrl+C` です。Vim 風の単キー操作（`j/k`、`o`、`q` など）は既定では無効です。使う場合だけ `kitty-probe browse --vim` で起動してください。WebView2 Runtime と既存の x64 SDK が必要です。ページが描き変われば、操作しなくてもペインを更新します。`kitty-probe browse https://rex-browser.invalid/live.html` は背景が 2 秒ごとに変わるオフラインの確認ページです。変更時は全体を PNG で転送し、上記のリング転送はまだ使いません。[前提・実画面・確認した操作](docs/browser.md)
 
 ## 検証器のビルド
 

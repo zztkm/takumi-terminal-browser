@@ -1,8 +1,14 @@
 //! Launch the actual PE with redirected handles. No terminal or Python needed.
-use std::process::{Command, Output, Stdio};
+use std::{
+    os::windows::process::CommandExt,
+    process::{Command, Output, Stdio},
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kitty-probe"))
+        .creation_flags(CREATE_NO_WINDOW)
         .args(args)
         .stdin(Stdio::null())
         .output()

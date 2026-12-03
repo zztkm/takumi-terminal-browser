@@ -1,4 +1,4 @@
-//! Interactive milestone: a persistent WebView2 document, PNG transport on demand.
+//! Persistent WebView2 document, with input and coalesced paint-driven snapshots.
 //! Browser input is never interpreted as a shell command or terminal markup.
 mod engine;
 mod keys;
@@ -27,7 +27,8 @@ Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Esc to dism
 Vim shortcuts are off by default. Pass --vim to enable the single-letter commands:
   j/k scroll, n select next link, b/f history, r reload, v redraw, q quit
   o enter a URL, i compose ASCII text in a focused field (Enter confirms, Esc cancels).
-Temporary profile, snapshots on actions, not a 30 fps live browser compositor.";
+Temporary profile; page changes refresh automatically (full PNG, not a video compositor).";
+const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 fn bad(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -223,19 +224,7 @@ impl Screen {
         // Only a prompt or an operation notice temporarily covers the last row.
         // Crop the existing placement; don't reflow the page or retransmit it on each keystroke.
         if self.line_row.is_none() && self.has_image {
-            self.out.write(b"\x1b[H")?;
-            let height = g.px.1 - g.px.1 / g.grid.1;
-            self.out.write(
-                graphics::crop_put(
-                    self.id,
-                    g.placement(true),
-                    0,
-                    Id::new(g.px.0).unwrap(),
-                    Id::new(height).unwrap(),
-                    Replies::Quiet,
-                )
-                .as_bytes(),
-            )?;
+            self.put_above_line(g)?;
         }
         self.line_row = Some(g.grid.1);
         self.out.write(
@@ -264,22 +253,55 @@ impl Screen {
         }
         Ok(())
     }
+    fn put_above_line(&self, g: Geometry) -> io::Result<()> {
+        let height = g.px.1 - g.px.1 / g.grid.1;
+        self.out.write(b"\x1b[H")?;
+        self.out.write(
+            graphics::crop_put(
+                self.id,
+                g.placement(true),
+                0,
+                Id::new(g.px.0).unwrap(),
+                Id::new(height).unwrap(),
+                Replies::Quiet,
+            )
+            .as_bytes(),
+        )
+    }
+    fn draw(&self, g: Geometry, png: &[u8]) -> io::Result<()> {
+        if png_size(png) != Some(g.px) {
+            return Err(bad("WebView2 capture size != measured viewport"));
+        }
+        self.out.write(b"\x1b[H")?;
+        let placement = self.line_row.is_none().then(|| g.placement(false));
+        graphics::transfer(
+            Pixels::Png(png),
+            self.id,
+            placement,
+            Replies::Quiet,
+            |apc| self.out.write(apc.as_bytes()),
+        )?;
+        if placement.is_none() {
+            self.put_above_line(g)?; // Keep the draft/notice visible; never edit its text.
+        }
+        Ok(())
+    }
+    fn refresh(&mut self, g: Geometry, engine: &mut Engine) -> io::Result<()> {
+        let f = engine.request("refresh")?;
+        // An empty refresh is a no-op, unlike an empty action reply. Don't clear
+        // the image, transient status, or edit session just because nothing changed.
+        if !f.png.is_empty() {
+            self.draw(g, &f.png)?;
+        } else if f.notice && self.line_row.is_none() {
+            self.line(g, &f.status)?;
+        }
+        Ok(())
+    }
     fn show(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
         let f = engine.request(cmd)?;
         self.erase_line()?;
         if !f.png.is_empty() {
-            if png_size(&f.png) != Some(g.px) {
-                return Err(bad("WebView2 capture size != measured viewport"));
-            }
-            self.out.write(b"\x1b[H")?;
-            let p = g.placement(false);
-            graphics::transfer(
-                Pixels::Png(&f.png),
-                self.id,
-                Some(p),
-                Replies::Quiet,
-                |apc| self.out.write(apc.as_bytes()),
-            )?;
+            self.draw(g, &f.png)?;
         } else {
             // The engine may already have navigated. Do not leave a stale page
             // on screen under an error status.
@@ -362,6 +384,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     let mut keyboard = State::Normal;
     let mut pending = VecDeque::new();
     let mut pressed = None;
+    let mut refresh_at = Instant::now() + REFRESH_INTERVAL;
     loop {
         let viewport = out.viewport()?;
         if viewport.size != g.grid {
@@ -371,8 +394,16 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
             pressed = None;
             continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
+        if Instant::now() >= refresh_at {
+            if screen.has_image {
+                screen.refresh(g, &mut engine)?;
+            }
+            // No catch-up queue if WebView2 or the terminal is slow.
+            refresh_at = Instant::now() + REFRESH_INTERVAL;
+        }
         if pending.is_empty() {
-            if !inp.has_event(150)? {
+            let wait = refresh_at.saturating_duration_since(Instant::now());
+            if !inp.has_event(wait.as_millis() as u32 + 1)? {
                 continue;
             }
             pending = inp.browser_events()?;

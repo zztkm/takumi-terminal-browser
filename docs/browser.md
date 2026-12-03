@@ -16,6 +16,8 @@ Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラ
 
 # 以下は Rex の専用ペイン内で。URL 省略時はネット接続不要の同梱ページ
 .\target\release\kitty-probe.exe browse
+# 入力不要の動作確認：同梱ページの背景色とカウンターが 2 秒ごとに変わる
+# .\target\release\kitty-probe.exe browse https://rex-browser.invalid/live.html
 # .\target\release\kitty-probe.exe browse https://example.org/
 # .\target\release\kitty-probe.exe browse --vim https://example.org/
 ```
@@ -47,6 +49,12 @@ Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラ
 
 キー入力の規則と再現テストは [Lean 4 の状態遷移モデル](../formal/README.md) を参照してください。
 
+## 入力を待たずに更新する仕組み
+
+1. C# ホストは WebView2 の DevTools Protocol の `LayerTree.layerPainted` と `LayerTree.layerTreeDidChange` を購読します。通知は「更新あり」のフラグにまとめ、通知ごとに画像を作ったりパイプへ割り込んで書いたりしません。
+2. Rust は入力待ちにも期限を設け、約 200 ms ごとに `refresh` を送ります。変更通知がなければ、ホストはキャプチャせずに PNG なしで返します。通知機能を有効にできない Runtime に限り、約 1 秒ごとのキャプチャに切り替えます。
+3. 更新があれば最新の表示範囲を PNG にし、直前に渡した PNG と SHA-256 が同じなら送信を省きます。キャプチャ中に来た通知は次回分に残します。画像を送るときも入力プロンプトや通知行は消さず、その上の本文だけを表示します。リサイズ・手動再描画・操作の応答は従来どおり全画像です。
+
 ## 境界と検証結果
 
 - `src/browser/` はキーとブラウザコマンドの振り分け、計測済みセル寸法からの viewport 設定、画像配置と後始末を担当。Rust が起動した x64 C# ヘルパー (`browser/WebHost.cs`) が WebView2 の STA、画面外の専用 HWND、メッセージループ、履歴、`CapturePreviewAsync` を担当します。制御と PNG は専用の標準入出力パイプで渡し、外部から接続できるデバッグポートは開きません。
@@ -58,20 +66,27 @@ Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラ
 - **ホイールの実画面試験:** 専用の Rex preview.46 ウィンドウに Windows の `WM_MOUSEWHEEL` を送って検証しました（物理デバイスを手で回した試験ではありません）。下方向でホームの青いヘッダーから黄色いフッターへ、逆方向で元のヘッダーへ戻ることを実画素で確認。終了後は primary screen に戻り、マウス報告モード 1000/1006 は両方 OFF。Rex のセル座標から本文内の位置を求め、そのセルの中央で WebView2 にホイール入力を渡します。連続した同じセル・方向の入力はまとめます。上下ホイールのみ対象で、Ctrl＋ホイールのズームは未対応です。
 - **クリックの実画面試験:** 専用の Rex ウィンドウでホームの「次のページを読む」に `WM_LBUTTONDOWN` / `WM_LBUTTONUP` を送り、`PrintWindow` でリンク先の緑のヘッダー、`b` で戻ったホームの青いヘッダーを確認しました。`Open:` 入力中に同じ場所をクリックしてもホームと入力欄は維持されました。物理マウスでの手動試験とは区別しています。
 - 左クリックもホイールと同様に端末セルの中央を使い、WebView2 に左ボタンの押下・解放を渡します。クリック先はブラウザが判定します。細いリンクにセル中央が重ならないときや新規ウィンドウを要求するリンクには、`Tab` → `Enter`（`--vim` なら `n` → `Enter` も可）で同じタブに開く方法もあります。
+- **自動再描画の実画面試験:** 専用の Windows Rex preview.48 で上記の `live.html` を開き、追加入力なしで `PrintWindow` の背景が青 → 緑 → 青に変わることを確認しました。`--vim` の `Open: draft` 入力中も本文の色が変わり、更新前後の端末テキストに同じ下書きが残りました。
 - **実エンジン試験:** 下記テストはオフラインで、2 ページ間の履歴、スクロールによる PNG の変化、800×500 → 640×360 の再キャプチャ、通常欄への `jq Rex!` 挿入 → ボタンから GET 送信 → `reader.html?note=jq+Rex%21`、一時プロファイルの消去を検査します。GUI の描画とホストからの応答を区別しています。
+
+### 新しい端末を開かずにテストする
+
+以下は今開いている PowerShell から実行できます。CLI 統合テストは実 EXE の標準出力・標準エラーをパイプで検査し、テストが起動する CLI 実行ファイルとパイプ専用の WebView2 ヘルパーには `CREATE_NO_WINDOW` を指定します。実際の対話入力を読むヘルパーには指定せず、親のコンソールを引き継ぎます。実 EXE の起動回数は減らさず、終了コードや出力の検査を維持します。WebView2 のテストは画面外の HWND を使用しますが、Rex のウィンドウは必要ありません。
 
 ```powershell
 cargo test --locked --offline
 # Build-Browser.ps1 実行後。既定以外の target ディレクトリなら REX_BROWSER_TEST_HOST に exe の絶対パスを指定
 cargo test --locked --offline --bin kitty-probe webview2_ -- --ignored --test-threads=1
+# webview2_idle_canvas_refresh は初回 PNG を受け取ってから canvas を一度描き変え、
+# 入力なしの更新で新しい PNG が届くこと、変化の前後では再送されないことを検査する
 # webview2_click_hit_test は余白と 2 番目のリンクをクリックし、遷移先と戻る履歴を照合する
 # webview2_wheel_hit_test はスクロール枠の内外にホイールを送り、枠と本文のどちらが動いたかを照合する
-# 別シェルから、自分が作ったテスト GUI の PID のみ指定する
-.\scripts\Test-RexBrowserPage.ps1 -RexPid <PID> -Expected home
 ```
+
+Rex に描かれた実画素を確かめる場合だけ、既に開いている専用の Rex ペインを使います。上のテストからは起動しません。ホームを表示した専用 GUI の PID を指定し、別の既存シェルから `.\scripts\Test-RexBrowserPage.ps1 -RexPid <PID> -Expected home` を実行してください。
 
 ## 次に接続するもの
 
-現在は**操作した時点での全 viewport のスナップショット**です。自律更新・動画・連続描画、ドラッグ、右・中クリック、一般的なフォーム編集、iframe 内フォーカスは未対応。ナビゲーション直後の短い待機は描画完了の保証ではなく、遅延ロード後は `--vim` の `v` で手動更新できます。操作中は次の入力処理まで待つため、キー入力から表示までのレイテンシも別途測る必要があります。
+現在の自動更新は**変更通知をまとめて全 viewport を撮り直す方式**です。中間フレームは省かれ、動画や GPU 合成のみのアニメーションの滑らかさ・全フレームの検知は保証しません。キャプチャや転送中は次の入力処理まで待つため、入力から表示までのレイテンシは別途測る必要があります。ドラッグ、右・中クリック、一般的なフォーム編集、iframe 内フォーカスは未対応です。
 
 [30 fps を実証したリング方式](scroll-30fps.md)は、同一画素を再利用できる静的本文に対する別試験です。今の `browse` が 30 fps という意味ではありません。次の描画マイルストーンは、実ページで再利用可能なスクロールと、固定要素・再レイアウトで全再描画が必要な場合を分離し、操作から Rex の実表示までを測ることです。
