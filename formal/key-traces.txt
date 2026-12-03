@@ -1,0 +1,53 @@
+# Reset starts a separate trace. Rows are decimal Win32 unit, repeat, editable(0/1), effect, resulting mode, draft byte length.
+# Plain: no letter command, including prompt entry or quit. Control keys still work.
+reset plain
+106 65535 0 ignore normal 0
+107 1 0 ignore normal 0
+110 1 0 ignore normal 0
+98 1 0 ignore normal 0
+102 1 0 ignore normal 0
+114 1 0 ignore normal 0
+118 1 0 ignore normal 0
+111 1 0 ignore normal 0
+105 1 1 ignore normal 0
+113 1 0 ignore normal 0
+9 1 0 tab normal 0
+13 1 0 follow normal 0
+27 1 0 dismiss normal 0
+3 1 0 quit stopped 0
+9 1 0 ignore stopped 0
+# Vim: editing is gated by WebView readiness. j and q are text in a draft.
+reset vim
+106 1 0 down normal 0
+107 1 0 up normal 0
+110 1 0 next normal 0
+98 1 0 back normal 0
+102 1 0 forward normal 0
+114 1 0 reload normal 0
+118 1 0 redraw normal 0
+105 1 0 begin-text normal 0
+105 1 1 begin-text text 0
+106 1 0 draft text 1
+113 3 0 draft text 4
+8 3 0 draft text 1
+32 1 0 draft text 2
+113 1 0 draft text 3
+13 1 0 insert:j%20q normal 0
+# Address: space, non-ASCII and Tab do not become commands. DEL respects repeat.
+111 1 0 draft address 0
+32 1 0 ignore address 0
+9 1 0 ignore address 0
+369 1 0 ignore address 0
+120 65535 0 draft address 4096
+127 65535 0 draft address 0
+113 1 0 draft address 1
+13 1 0 open:q normal 0
+111 1 0 draft address 0
+27 1 0 dismiss normal 0
+105 1 1 begin-text text 0
+97 65535 0 draft text 1024
+3 1 0 quit stopped 0
+reset vim
+113 0 0 ignore normal 0
+369 1 0 ignore normal 0
+113 1 0 quit stopped 0

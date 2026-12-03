@@ -1,6 +1,7 @@
 //! Interactive milestone: a persistent WebView2 document, PNG transport on demand.
 //! Browser input is never interpreted as a shell command or terminal markup.
 mod engine;
+mod keys;
 use crate::{
     console::{self, InputEvent, Port},
     fresh_id,
@@ -8,6 +9,7 @@ use crate::{
     size::{Pair, Sizes},
 };
 use engine::{Engine, png_size};
+use keys::{Effect, State};
 use kitty_probe::{
     graphics::{self, Pixels, Placement, Replies},
     response::{Parser, Reply},
@@ -290,7 +292,7 @@ impl Screen {
         Ok(f.edit_ready)
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prompt {
     Address,
     Text,
@@ -334,11 +336,6 @@ impl BrowseOptions {
             vim,
         }))
     }
-
-    // Outside a draft, only standard control keys are commands unless opted in.
-    fn accepts_command_key(&self, b: u8) -> bool {
-        self.vim || matches!(b, 27 | b'\t' | b'\r')
-    }
 }
 
 pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
@@ -362,7 +359,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     };
     out.write(b"\x1b[?1049h\x1b[?25l\x1b[?1006h\x1b[?1000h")?;
     screen.show(g, &mut engine, &format!("open {}", options.url))?;
-    let mut edit: Option<(Prompt, String)> = None;
+    let mut keyboard = State::Normal;
     let mut pending = VecDeque::new();
     let mut pressed = None;
     loop {
@@ -370,7 +367,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         if viewport.size != g.grid {
             g = Geometry::measure(inp, out)?;
             screen.show(g, &mut engine, &format!("resize {}x{}", g.px.0, g.px.1))?;
-            edit = None;
+            keyboard = State::Normal;
             pressed = None;
             continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
@@ -389,7 +386,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         let (unit, repeat) = match event {
             InputEvent::CancelClick => continue,
             InputEvent::LeftButton { cell, down } => {
-                let hit = if edit.is_none() && screen.has_image {
+                let hit = if keyboard == State::Normal && screen.has_image {
                     g.page_point(cell, viewport.origin, screen.line_row.is_some())
                 } else {
                     None
@@ -405,7 +402,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 if let Some((x, y)) = g.page_point(cell, viewport.origin, screen.line_row.is_some())
                 {
                     screen.show(g, &mut engine, &format!("wheel {x} {y} {dy}"))?;
-                    if let Some((prompt, s)) = &edit {
+                    if let State::Draft(prompt, s) = &keyboard {
                         // Scrolling the page must not commit or discard a draft.
                         screen.line(g, &prompt.display(s, g.grid.0))?;
                     }
@@ -413,85 +410,40 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 continue;
             }
         };
-        if unit == 3 {
-            break;
-        }
-        let Ok(b) = u8::try_from(unit) else {
-            continue;
-        };
-        let cmd = if let Some((prompt, s)) = edit.as_mut() {
-            match b {
-                27 => {
-                    edit = None;
-                    screen.dismiss(g)?;
-                    continue;
-                }
-                b'\r' => {
-                    if *prompt == Prompt::Address && !url_ok(s) {
-                        edit = None;
-                        screen.line(g, "Invalid HTTP(S) address")?;
-                        continue;
-                    }
-                    let c = match prompt {
-                        Prompt::Address => format!("open {s}"),
-                        Prompt::Text => format!("insert {s}"),
-                    };
-                    edit = None;
-                    c
-                }
-                8 | 127 => {
-                    s.pop();
-                    screen.line(g, &prompt.display(s, g.grid.0))?;
-                    continue;
-                }
-                32..=126 if b != 32 || *prompt == Prompt::Text => {
-                    for _ in 0..usize::from(repeat).min(prompt.limit() - s.len()) {
-                        s.push(b as char);
-                    }
-                    screen.line(g, &prompt.display(s, g.grid.0))?;
-                    continue;
-                }
-                _ => continue,
-            }
-        } else {
-            if !options.accepts_command_key(b) {
+        let cmd = match keyboard.press(options.vim, unit, repeat) {
+            Effect::Ignore => continue,
+            Effect::Quit => break,
+            Effect::Dismiss => {
+                screen.dismiss(g)?;
                 continue;
             }
-            match b {
-                27 => {
-                    screen.dismiss(g)?;
+            Effect::ShowDraft => {
+                if let State::Draft(prompt, s) = &keyboard {
+                    screen.line(g, &prompt.display(s, g.grid.0))?;
+                }
+                continue;
+            }
+            Effect::BeginText => {
+                keyboard.text_reply(screen.show(g, &mut engine, "begin-text")?);
+                continue;
+            }
+            Effect::Submit(Prompt::Address, s) => {
+                if !url_ok(&s) {
+                    screen.line(g, "Invalid HTTP(S) address")?;
                     continue;
                 }
-                b'q' => break,
-                b'j' => "down".into(),
-                b'k' => "up".into(),
-                b'n' => "next".into(),
-                b'\r' => "follow".into(),
-                b'b' => "back".into(),
-                b'f' => "forward".into(),
-                b'r' => "reload".into(),
-                b'v' => {
-                    let next = Geometry::measure(inp, out)?;
-                    if next == g {
-                        "paint".into()
-                    } else {
-                        g = next;
-                        format!("resize {}x{}", g.px.0, g.px.1)
-                    }
+                format!("open {s}")
+            }
+            Effect::Submit(Prompt::Text, s) => format!("insert {s}"),
+            Effect::Command(cmd) => cmd.into(),
+            Effect::Redraw => {
+                let next = Geometry::measure(inp, out)?;
+                if next == g {
+                    "paint".into()
+                } else {
+                    g = next;
+                    format!("resize {}x{}", g.px.0, g.px.1)
                 }
-                b'\t' => "tab".into(),
-                b'i' => {
-                    if screen.show(g, &mut engine, "begin-text")? {
-                        edit = Some((Prompt::Text, String::new()));
-                    }
-                    continue;
-                }
-                b'o' => {
-                    edit = Some((Prompt::Address, String::new()));
-                    screen.line(g, "Open: ")?;
-                    continue;
-                }
-                _ => continue,
             }
         };
         screen.show(g, &mut engine, &cmd)?;
@@ -521,12 +473,7 @@ mod tests {
         ] {
             let options = parse(args).unwrap().unwrap();
             assert_eq!(options.url, url);
-            for &key in b"jknbfroivq" {
-                assert_eq!(options.accepts_command_key(key), enabled);
-            }
-            for key in [27, b'\t', b'\r'] {
-                assert!(options.accepts_command_key(key));
-            }
+            assert_eq!(options.vim, enabled);
         }
         for args in [
             &["--unknown"][..],

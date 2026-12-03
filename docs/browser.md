@@ -45,6 +45,8 @@ Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラ
 
 `--vim` で同梱フォームを試すには、ホームで `n` → `Tab` → `i` → テキスト → `Enter` → `Tab` → `Enter`。GET で送ったテキストを 2 ページ目が `textContent` で表示します。**試験用の平文だけを入力**してください。パスワード・認証・IME・任意の編集ウィジェットには対応していません。
 
+キー入力の規則と再現テストは [Lean 4 の状態遷移モデル](../formal/README.md) を参照してください。
+
 ## 境界と検証結果
 
 - `src/browser/` はキーとブラウザコマンドの振り分け、計測済みセル寸法からの viewport 設定、画像配置と後始末を担当。Rust が起動した x64 C# ヘルパー (`browser/WebHost.cs`) が WebView2 の STA、画面外の専用 HWND、メッセージループ、履歴、`CapturePreviewAsync` を担当します。制御と PNG は専用の標準入出力パイプで渡し、外部から接続できるデバッグポートは開きません。
