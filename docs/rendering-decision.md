@@ -1,4 +1,4 @@
-# 採否決定: Windows 版 Rex の Terminal Browser に使う画像転送方式
+# 採否決定: Windows 版 Rex 上の Takumi Terminal Browser に使う画像転送方式
 
 **決定: ページ閲覧と局所操作を目的にした Rex 専用の試作には Kitty Graphics Protocol を採用する。1080p スクロールを毎回全転送・外接矩形転送する方式は採用しない。** 後続の[実画面による 30 fps 検証](scroll-30fps.md)で、静的な本文の縦スクロールには **画像内の表示範囲を動かし、帯を補充する方式を採用**する判断に更新した。同じ端末でも、キャレットの変更なら 1 KB 弱で済む一方、19 px のスクロールでは変更を含む矩形が画面の約 88% に達した。ブラウザ本体や WebView2 は実装していない。
 
@@ -51,7 +51,7 @@
 
 ```bat
 rem 単一条件の例。対照は --mode full
- target\release\kitty-probe compare --mode dirty --case input --frames 20 2>target\input-dirty.log
+ target\release\ttb compare --mode dirty --case input --frames 20 2>target\input-dirty.log
 rem 45 runs。出力先には存在しないディレクトリを指定
  scripts\Measure-RexDamage.cmd target\new-damage-logs
 rem GUI 検証。12345 はこの専用 Rex GUI の PID に置き換える

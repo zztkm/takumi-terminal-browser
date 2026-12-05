@@ -68,9 +68,9 @@
 MSVC release で `cargo build --release`。以下は **専用 Rex ペイン内の cmd.exe** の例。stderr をグラフィックスと合流させない。サイズ応答が来ない環境では不明のままエラーで停止する（推定値で図形を合わせない）。
 
 ```bat
-target\release\kitty-probe bench --pixels 1280x720 --frames 20 2>target\720.log
-target\release\kitty-probe bench --pixels 1920x1080 --frames 20 2>target\1080.log
-target\release\kitty-probe bench --pixels 1920x1080 --frames 38 --expect-keys abcdefghijklmnopqrstuvwxyz 2>target\keys.log
+target\release\ttb bench --pixels 1280x720 --frames 20 2>target\720.log
+target\release\ttb bench --pixels 1920x1080 --frames 20 2>target\1080.log
+target\release\ttb bench --pixels 1920x1080 --frames 38 --expect-keys abcdefghijklmnopqrstuvwxyz 2>target\keys.log
 ```
 
 3 本目は別のシェルから `READY` / 最初の `begin` を確認して、**そのテスト専用 session と block の ID を明示**し、終了する前に送る。例（PowerShell）。作業中の他のペインには送らない。
@@ -94,7 +94,7 @@ foreach ($group in 'abcd','efgh','ijkl','mnop','qrst','uvwx','yz') {
 ```
 
 ```bat
-target\release\kitty-probe bench --pixels 1920x1080 --frames 6 --interval-ms 2400 2>target\resize-a.log
+target\release\ttb bench --pixels 1920x1080 --frames 6 --interval-ms 2400 2>target\resize-a.log
 ```
 
 **異なる DPI のディスプレイがある場合**は上の自動リサイズを使わず、`--frames 20 --interval-ms 2500 --repair-resize` で起動し、更新中に専用ウィンドウを移動する。移動前後の安定したフレームで、別の PowerShell から `scripts\Measure-RexPage.ps1 -RexPid $testGuiPid -Columns <post_gridの列> -Rows <行>` を実行する。同じ HWND で **dpi 値が実際に変わった**こと、`post_cell` と実測 `marker`、`offset`、`border` の一致を記録する。最後に元のモニターに戻す。スクリプトの DPI awareness は観測側のスレッドだけに設定し復元する。

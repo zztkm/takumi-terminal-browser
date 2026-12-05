@@ -1,29 +1,21 @@
-# Terminal Browser: WebView2 を使う最初の実装
+# ブラウザの操作と検証
 
-`kitty-probe browse` は画像ベンチではなく、1 個の WebView2 インスタンスで HTML/CSS をレイアウトし、JavaScript を実行してページ間を移動する試作です。Rex では Kitty、Windows Terminal では [Sixel](#windows-terminal-の-sixel-試験実装) を使います。以下は同梱 HTML を表示した **Rex のウィンドウから採取した画像**（本文上部、フォーム追加前）です。
+`ttb browse` は画像ベンチではなく、1 個の WebView2 インスタンスで HTML/CSS をレイアウトし、JavaScript を実行してページ間を移動する試作です。Rex では Kitty、Windows Terminal では [Sixel](#windows-terminal-の-sixel-試験実装) を使います。以下は同梱 HTML を表示した **Rex のウィンドウから採取した画像**（改名前・フォーム追加前）です。
 
 ![Rex に表示された WebView2 のホームページ](images/browser-home.png)
 
 ## 起動
 
-Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラウザだけは追加で x64 WebView2 SDK（.NET Framework 用 Core DLL、対応する native loader）を使います。検証機では既存の Visual Studio 同梱 SDK 1.0.3485.44 を使用しました。ビルドは SDK の DLL を参照し、インストール、ダウンロード、VS からの DLL の再配布は行いません。SDK がない機体でも検証器自体は従来どおりビルドできます。
+[ソースからのビルド手順](build.md)を済ませてから、Rex または Windows Terminal の専用ペインで起動します。リポジトリ直下の PowerShell で次のどちらかを実行してください。
 
 ```powershell
-# repo 直下。既存の VS 18/2022 の SDK を検出できる場合
-.\scripts\Build-Browser.ps1
-# または展開済みの新しい公式 Microsoft.Web.WebView2 SDK のルートを明示
-# .\scripts\Build-Browser.ps1 -SdkRoot C:\path\to\Microsoft.Web.WebView2
-
-# 専用ペインでいずれかを実行。URL 省略時はネット接続不要の同梱ページ
-.\target\release\kitty-probe.exe browse                  # Rex / Kitty (既定)
-.\target\release\kitty-probe.exe browse --graphics sixel # Windows Terminal
-# 入力不要の動作確認：同梱ページの背景色とカウンターが 2 秒ごとに変わる
-# .\target\release\kitty-probe.exe browse https://rex-browser.invalid/live.html
-# .\target\release\kitty-probe.exe browse https://example.org/
-# .\target\release\kitty-probe.exe browse --vim https://example.org/
+.\target\release\ttb.exe browse                  # Rex / Kitty (既定)
+.\target\release\ttb.exe browse --graphics sixel # Windows Terminal
 ```
 
-ヘルパー `terminal-browser-host.exe` とローカルの SDK 参照先 `webview2.paths` が `kitty-probe.exe` の隣に生成されます。SDK を移した場合や本体を更新した場合は `Build-Browser.ps1` でヘルパーも再ビルドしてください。Rust の外部クレートは使いません。診断だけ保存するには **cmd.exe** で `target\release\kitty-probe.exe browse 2>target\browser-form.log`。このログは画面録画でも操作履歴でもなく、正常時は空で構いません。
+URL 省略時はネット接続不要の同梱ホームが開きます。外部ページは末尾に `https://example.org/` のような URL を指定します。入力なしの更新を確認するには、同梱の `https://rex-browser.invalid/live.html` を指定してください。背景とカウンターが 2 秒ごとに変わります。オプション一覧は `ttb browse --help` で確認できます。
+
+診断だけ保存するには **cmd.exe** で `target\release\ttb.exe browse 2>target\browser-form.log`。このログは画面録画でも操作履歴でもなく、正常時は空で構いません。
 
 **通常の操作**（`--vim` の有無にかかわらず有効）
 
@@ -80,8 +72,8 @@ Windows 11 x64、Rust MSVC、既存の WebView2 Runtime が必要です。ブラ
 
 ```powershell
 cargo test --locked --offline
-# Build-Browser.ps1 実行後。既定以外の target ディレクトリなら REX_BROWSER_TEST_HOST に exe の絶対パスを指定
-cargo test --locked --offline --bin kitty-probe webview2_ -- --ignored --test-threads=1
+# Build-Browser.ps1 実行後。既定以外の target ディレクトリなら REX_BROWSER_TEST_HOST に ttb-webview2-host.exe の絶対パスを指定
+cargo test --locked --offline --bin ttb webview2_ -- --ignored --test-threads=1
 # webview2_idle_canvas_refresh は初回 PNG を受け取ってから canvas を一度描き変え、
 # 入力なしの更新で新しい PNG が届くこと、変化の前後では再送されないことを検査する
 # webview2_click_hit_test は余白と 2 番目のリンクをクリックし、遷移先と戻る履歴を照合する
@@ -117,8 +109,8 @@ Rex に描かれた実画素を確かめる場合だけ、既に開いている�
 専用の Rex ウィンドウを用意し、次を `cmd.exe` で別々に実行します。
 
 ```bat
-target\release\kitty-probe.exe browse --trace-frames 2>target\browser-full.log
-target\release\kitty-probe.exe browse --trace-frames --kitty-damage 2>target\browser-damage.log
+target\release\ttb.exe browse --trace-frames 2>target\browser-full.log
+target\release\ttb.exe browse --trace-frames --kitty-damage 2>target\browser-damage.log
 ```
 
 各回、「試し書き」から文字を消してフォーカスを当て、専用ウィンドウを前面にしたまま、別のシェルで測定します。スクリプトは `W` と Backspace を OS に注入するため、測定中は他のウィンドウに切り替えないでください。下の `-X` / `-Y` は上記環境での値です。ウィンドウやフォントを変えた場合は、入力後の `W` を含みカーソル列を除く 12×11 px 領域の左上に調整してください。
@@ -162,10 +154,10 @@ FPS は、端末へ送った回数ではなく、表示されている Rex ウ�
 ビルド後、Windows Terminal の専用タブで実行します。端末の自動判定はしません。`sixel` 単体は WebView2 SDK がなくても `cargo build --release` で試せます。
 
 ```powershell
-.\target\release\kitty-probe.exe sixel --trace            # 80×48 のグラデーション
-.\target\release\kitty-probe.exe browse --graphics sixel   # 同梱ホーム
+.\target\release\ttb.exe sixel --trace            # 80×48 のグラデーション
+.\target\release\ttb.exe browse --graphics sixel   # 同梱ホーム
 # 入力なしの更新を確認する場合
-.\target\release\kitty-probe.exe browse --graphics sixel https://rex-browser.invalid/live.html
+.\target\release\ttb.exe browse --graphics sixel https://rex-browser.invalid/live.html
 ```
 
 ![Windows Terminal 安定版に Sixel で表示した WebView2 のホーム](images/browser-windows-terminal-sixel.png)

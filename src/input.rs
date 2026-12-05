@@ -129,9 +129,9 @@ impl Reader {
         &self,
         w: &mut crate::diagnostics::Wire,
         limit: Duration,
-        mut accept: impl FnMut(kitty_probe::response::Reply) -> bool,
+        mut accept: impl FnMut(takumi_terminal_browser::response::Reply) -> bool,
     ) -> io::Result<Outcome> {
-        let mut parser = kitty_probe::response::Parser::default();
+        let mut parser = takumi_terminal_browser::response::Parser::default();
         let mut received = 0;
         let start = Instant::now();
         let result = collect(&self.rx, limit, |bytes| {
@@ -205,7 +205,7 @@ mod tests {
     fn partial_read_then_deadline() {
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(b"\x1b_Gi=1".to_vec())).unwrap();
-        let mut p = kitty_probe::response::Parser::default();
+        let mut p = takumi_terminal_browser::response::Parser::default();
         assert_eq!(
             collect(&rx, Duration::from_millis(50), |b| b
                 .iter()

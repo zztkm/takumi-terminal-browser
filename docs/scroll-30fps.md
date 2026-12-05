@@ -54,4 +54,4 @@ powershell -NoProfile -File scripts\Test-RexScroll.ps1 -RexPid 12345 -Mode ring 
 powershell -NoProfile -File scripts\Test-RexScroll.ps1 -RexPid 12345 -Mode omit-band -NewDirectory target\new-control
 ```
 
-観測器なしで `kitty-probe scroll ring 2>target\ring.log` とするだけでは、画面の fps を測ったことにはならない。測定済みの生データは、ZIP を展開した先で `scripts\Measure-RexScrollResult.ps1 <試行ディレクトリ>` を実行すれば再集計できる。
+観測器なしで `ttb scroll ring 2>target\ring.log` とするだけでは、画面の fps を測ったことにはならない。測定済みの生データは、ZIP を展開した先で `scripts\Measure-RexScrollResult.ps1 <試行ディレクトリ>` を実行すれば再集計できる。

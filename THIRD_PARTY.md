@@ -1,0 +1,11 @@
+# 外部依存とライセンス
+
+本プロジェクトのコード・ドキュメントは [MIT ライセンス](LICENSE) です。外部ソフトウェアにはそれぞれの配布元の条件が適用されます。
+
+| 外部ソフトウェア | 用途と入手先 |
+| --- | --- |
+| Microsoft WebView2 SDK | C# ホストのビルドと実行時の DLL 読み込みに使用します。[公式 NuGet パッケージ](https://www.nuget.org/packages/Microsoft.Web.WebView2) に含まれる `LICENSE.txt` と `NOTICE.txt` を参照してください。 |
+| Microsoft Edge WebView2 Runtime | ページを表示するために必要です。[Microsoft の配布ページ](https://developer.microsoft.com/microsoft-edge/webview2/) を参照してください。 |
+| Rex / Windows Terminal | 動作を確認したターミナルです。[Rex](https://www.superlogical.com/rex/) または [Windows Terminal](https://github.com/microsoft/terminal) を別途用意してください。 |
+
+Rust の外部クレートはありません。このリポジトリには SDK・Runtime・ターミナル本体のバイナリを同梱していません。ビルドスクリプトはローカルの SDK を参照し、DLL をコピーしません。外部バイナリを含む配布物を作る場合は、本体の MIT ライセンスとは別に、各配布元の再配布条件を確認してください。

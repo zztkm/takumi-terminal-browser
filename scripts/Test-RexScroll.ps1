@@ -6,7 +6,7 @@ if($window.ProcessName -ne 'rex' -or !$window.MainWindowHandle){throw 'Specify t
 $dir=(New-Item -ItemType Directory -Path $NewDirectory -ErrorAction Stop).FullName
 if(!('ScrollObserver' -as [type])){Add-Type -Path "$PSScriptRoot\ScrollObserver.cs" -ReferencedAssemblies System.Drawing}
 $si=New-Object Diagnostics.ProcessStartInfo
-$si.FileName=(Resolve-Path "$PSScriptRoot\..\target\release\kitty-probe.exe").Path
+$si.FileName=(Resolve-Path "$PSScriptRoot\..\target\release\ttb.exe").Path
 $si.Arguments="scroll $Mode"; $si.UseShellExecute=$false; $si.RedirectStandardError=$true
 $p=[Diagnostics.Process]::Start($si)
 try{

@@ -11,11 +11,6 @@ use crate::{
 };
 use engine::{Capture, Engine, Frame};
 use keys::{Effect, State};
-use kitty_probe::{
-    graphics::{self, Pixels, Placement, Replies},
-    response::{Parser, Reply},
-    sixel,
-};
 use refresh::RefreshClock;
 use std::{
     collections::VecDeque,
@@ -23,8 +18,13 @@ use std::{
     num::NonZeroU32 as Id,
     time::{Duration, Instant},
 };
+use takumi_terminal_browser::{
+    graphics::{self, Pixels, Placement, Replies},
+    response::{Parser, Reply},
+    sixel,
+};
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "kitty-probe browse [--graphics kitty|sixel] [--kitty-damage] [--trace-frames] [--vim] [http(s)://URL]
+const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage] [--trace-frames] [--vim] [http(s)://URL]
 Build with scripts/Build-Browser.ps1. Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 --kitty-damage enables experimental partial redraws on Rex. --trace-frames reports timings and byte counts to stderr.

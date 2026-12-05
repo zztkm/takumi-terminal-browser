@@ -1,10 +1,10 @@
 use crate::{Options, Wire, fresh_id, input, pattern};
-use kitty_probe::{
+use std::{io, num::NonZeroU32 as Id, thread};
+use takumi_terminal_browser::{
     graphics::{self, Pixels, Placement, Replies},
     response::Reply,
     sixel,
 };
-use std::{io, num::NonZeroU32 as Id, thread};
 
 // Silence is useful for visual checks; opt-in acknowledgements test the store
 // independently of the client's renderer. Delete itself has no required ACK.

@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][int]$RexPid,
       [string]$NewResult,
       [ValidateSet('blink','input','scroll','idle','mixed')][string[]]$Cases=@('blink','input','scroll','idle','mixed'))
 $ErrorActionPreference='Stop'
-$exe=(Resolve-Path "$PSScriptRoot\..\target\release\kitty-probe.exe").Path
+$exe=(Resolve-Path "$PSScriptRoot\..\target\release\ttb.exe").Path
 if($NewResult){New-Item -ItemType File -Path $NewResult -ErrorAction Stop | Out-Null}
 $failed=$false
 foreach($case in $Cases){

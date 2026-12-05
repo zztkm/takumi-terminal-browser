@@ -8,17 +8,17 @@ use crate::{
     diagnostics::Wire,
     fresh_id, input, invalid,
 };
-use kitty_probe::graphics::Pixels;
 use std::{
     io::{self, IsTerminal},
     num::NonZeroU32 as Id,
     time::{Duration, Instant},
 };
+use takumi_terminal_browser::graphics::Pixels;
 
 const W: usize = 1920;
 const H: usize = 1080;
 type Pixel = [u8; 4];
-const HELP: &str = "kitty-probe compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed [--frames 1..120] [--hold-ms 0..3000]\nDedicated Rex console; redirect stderr. Fixed 1920x1080 RGBA. Warm full seed is logged separately.\nDirty edits the bounding rectangle of changed pixels; auto uses full at >=50% coverage.\nNo-change is a local skip (no ACK). A changed geometry or failed ACK invalidates the run.";
+const HELP: &str = "ttb compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed [--frames 1..120] [--hold-ms 0..3000]\nDedicated Rex console; redirect stderr. Fixed 1920x1080 RGBA. Warm full seed is logged separately.\nDirty edits the bounding rectangle of changed pixels; auto uses full at >=50% coverage.\nNo-change is a local skip (no ACK). A changed geometry or failed ACK invalidates the run.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {

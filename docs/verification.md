@@ -21,9 +21,9 @@
 | `cargo check --all-targets` | lib / bin / tests が型検査を通過 | PASS |
 | `cargo clippy --all-targets -- -D warnings` | 警告なし | PASS |
 | `cargo test` | 14 passed（lib 7、bin 5、CLI 統合 2）、対話コンソール専用 1 ignored | PASS |
-| `cargo test --bin kitty-probe live_restore_after_error -- --ignored --test-threads=1` | Rex 内で別途実行、両 SetConsoleMode 後の疑似エラーから**実ハンドルの読み戻し値**が復元、1 passed | PASS |
+| `cargo test --bin ttb live_restore_after_error -- --ignored --test-threads=1` | Rex 内で別途実行、両 SetConsoleMode 後の疑似エラーから**実ハンドルの読み戻し値**が復元、1 passed | PASS |
 | `cargo build --release` および `cargo build --release --target x86_64-pc-windows-msvc` | ネイティブ EXE 生成 | PASS |
-| `cargo tree` | `kitty-probe v0.1.0` の 1 ノードのみ。Cargo.lock にも外部パッケージなし | PASS |
+| `cargo tree` | `kitty-probe v0.1.0`（当時のパッケージ名）の 1 ノードのみ。Cargo.lock にも外部パッケージなし | PASS |
 
 Base64 の余り 0/1/2・記号、raw 長の不一致とオーバーフロー、3072 前後・ちょうど 2 チャンク・端数、i/p、最終 m、分割・連結・不正・過長・未完の応答と期限、通常キーとの混在、サイズの縦横順、ガードの設定/後続処理エラーをテスト。統合試験は実 EXE のパイプ出力を調べ、診断の混入がないこととリダイレクト時の query 拒否も確認した。
 
@@ -96,7 +96,7 @@ Windows の Rex で新規ペインを開き、リポジトリ直下で PowerShel
 
 ```powershell
 cargo build --release
-$k = ".\target\release\kitty-probe.exe"
+$k = ".\target\release\ttb.exe"
 cmd /c ver
 rex --version
 & $k info
@@ -111,14 +111,14 @@ foreach ($op in "rgb","rgba","png","chunked","placement","update","delete") {
 }
 & $k delete --ack --trace 2> .\target\delete-ack.log
 & $k console
-cargo test --bin kitty-probe live_restore_after_error -- --ignored --test-threads=1
+cargo test --bin ttb live_restore_after_error -- --ignored --test-threads=1
 ```
 
 目視はこのページの比較画像と照合する。描画失敗時も、stdout の VT モード、`tx` ヘッダとチャンク数、`rx` の APC/CSI の違い、待機時間、終了後のモードを個別に記録する。他のアプリの画像があるペインで消去試験をしない。Rex 以外で再現しなければ、同じ Windows 版・実行ファイルを使ったまま端末だけを変えて試す。
 
 ## Windows Terminal での比較
 
-2026-12-03、Windows 11 x64（10.0.26300.9974）、`kitty-probe` の release ビルド（`fd18c87`）。各版の `wt.exe` から専用ウィンドウを開き、表示中のタブで stdin/stdout をコンソールにつないだまま実行した。`WindowsTerminal.exe` のパッケージパス、`WT_SESSION`、両ハンドルの `GetConsoleMode` を確認した。起動元から継承した `TERM_PROGRAM=rex` は判定に使っていない。
+2026-12-03、Windows 11 x64（10.0.26300.9974）、改名前の `kitty-probe` の release ビルド（`fd18c87`）。各版の `wt.exe` から専用ウィンドウを開き、表示中のタブで stdin/stdout をコンソールにつないだまま実行した。`WindowsTerminal.exe` のパッケージパス、`WT_SESSION`、両ハンドルの `GetConsoleMode` を確認した。起動元から継承した `TERM_PROGRAM=rex` は判定に使っていない。
 
 | 試験 | 安定版 1.25.3131.0 | Canary 1.27.3361.0 |
 |---|---|---|
@@ -137,12 +137,12 @@ cargo test --bin kitty-probe live_restore_after_error -- --ignored --test-thread
 
 ```bat
 cargo build --release
-target\release\kitty-probe.exe console
-target\release\kitty-probe.exe size --trace
-target\release\kitty-probe.exe query --input vt --trace
+target\release\ttb.exe console
+target\release\ttb.exe size --trace
+target\release\ttb.exe query --input vt --trace
 echo query exit=%ERRORLEVEL%
-target\release\kitty-probe.exe png 2>target\wt-png.log
-target\release\kitty-probe.exe browse
+target\release\ttb.exe png 2>target\wt-png.log
+target\release\ttb.exe browse
 ```
 
 ## この検証が証明していないもの

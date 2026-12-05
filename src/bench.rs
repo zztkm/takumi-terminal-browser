@@ -9,17 +9,17 @@ use crate::{
     invalid, pair,
     size::{Pair, Sizes},
 };
-use kitty_probe::{
-    graphics::{self, Pixels, Placement, Replies},
-    response::{Parser, Reply},
-};
 use std::{
     io::{self, IsTerminal},
     num::NonZeroU32 as Id,
     time::{Duration, Instant},
 };
+use takumi_terminal_browser::{
+    graphics::{self, Pixels, Placement, Replies},
+    response::{Parser, Reply},
+};
 
-const HELP: &str = "kitty-probe bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize]\nDedicated console only. Redirect stderr to a log. Alternates two cached RGBA pages.\nDefaults: 1280x720, 8 frames, no interval. Max 3840x2160 (8,294,400 pixels), 120 frames,\n3000 ms interval, 120 s run. Expected keys are unique lowercase ASCII in the order sent.\nExit 0 completed, 1 I/O/protocol/usage error, 2 key mismatch. ACK is not presentation.";
+const HELP: &str = "ttb bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize]\nDedicated console only. Redirect stderr to a log. Alternates two cached RGBA pages.\nDefaults: 1280x720, 8 frames, no interval. Max 3840x2160 (8,294,400 pixels), 120 frames,\n3000 ms interval, 120 s run. Expected keys are unique lowercase ASCII in the order sent.\nExit 0 completed, 1 I/O/protocol/usage error, 2 key mismatch. ACK is not presentation.";
 const ACK_WAIT: Duration = Duration::from_secs(5);
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 

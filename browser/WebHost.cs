@@ -21,7 +21,7 @@ internal static class WebHost {
     [STAThread] static int Main(string[] args) {
         try {
             if((args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage"))) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
-            string[] paths=File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"webview2.paths"));
+            string[] paths=File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"ttb-webview2.paths"));
             if(paths.Length!=2 || !Path.IsPathRooted(paths[0]) || !Path.IsPathRooted(paths[1])) return 2;
             Assembly core=Assembly.LoadFrom(paths[0]);
             AppDomain.CurrentDomain.AssemblyResolve+=(s,e)=>e.Name==core.FullName?core:null;

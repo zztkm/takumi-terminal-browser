@@ -10,7 +10,7 @@ const FRAMES: u32 = 300;
 const DOC: u32 = H + STEP * FRAMES;
 // Mirror a 60-band ring so even a viewport crossing the seam needs only one put.
 const RING: u32 = 60 * STEP;
-const HELP: &str = "kitty-probe scroll cached|refill|ring|omit-band\nDedicated Rex console; redirect stderr. 300 cropped puts at 30 Hz, 1920x1080 source.\ncached preloads the entire document. refill reserves the same atlas but fills each new 19-row band before its put. ring uses a bounded mirrored atlas and refills outside the old and new viewports. Negative control omit-band leaves band 151 blank. Use scripts/Test-RexScroll.ps1 to measure visible IDs, not ACK FPS.";
+const HELP: &str = "ttb scroll cached|refill|ring|omit-band\nDedicated Rex console; redirect stderr. 300 cropped puts at 30 Hz, 1920x1080 source.\ncached preloads the entire document. refill reserves the same atlas but fills each new 19-row band before its put. ring uses a bounded mirrored atlas and refills outside the old and new viewports. Negative control omit-band leaves band 151 blank. Use scripts/Test-RexScroll.ps1 to measure visible IDs, not ACK FPS.";
 fn color(y: u32) -> [u8; 4] {
     let b = y / STEP;
     [

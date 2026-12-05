@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const HOST_EXE: &str = "ttb-webview2-host.exe";
+const HOST_PATHS: &str = "ttb-webview2.paths";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
 #[derive(Clone, Copy)]
@@ -63,10 +65,10 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
         r.read_exact(&mut metadata)?;
         let words = metadata.as_chunks::<4>().0;
         let [w, h, x, y, pw, ph] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
-        if kitty_probe::sixel::rgb_len(w, h).is_none()
+        if takumi_terminal_browser::sixel::rgb_len(w, h).is_none()
             || x.checked_add(pw).is_none_or(|right| right > w)
             || y.checked_add(ph).is_none_or(|bottom| bottom > h)
-            || kitty_probe::sixel::rgb_len(pw, ph).map(|n| n / 3 * 4) != Some(n - 24)
+            || takumi_terminal_browser::sixel::rgb_len(pw, ph).map(|n| n / 3 * 4) != Some(n - 24)
         {
             return Err(bad("invalid WebView2 patch dimensions or length"));
         }
@@ -83,7 +85,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
         r.read_exact(&mut dimensions)?;
         let w = u32::from_le_bytes(dimensions[..4].try_into().unwrap());
         let h = u32::from_le_bytes(dimensions[4..].try_into().unwrap());
-        if kitty_probe::sixel::rgb_len(w, h) != Some(n - 8) {
+        if takumi_terminal_browser::sixel::rgb_len(w, h) != Some(n - 8) {
             return Err(bad("invalid WebView2 RGB dimensions or length"));
         }
         (n - 8, Some((w, h)))
@@ -160,14 +162,10 @@ pub(super) struct Engine {
 }
 impl Engine {
     pub fn start(size: (u32, u32), capture: Capture) -> io::Result<Self> {
-        Self::start_at(
-            &env::current_exe()?.with_file_name("terminal-browser-host.exe"),
-            size,
-            capture,
-        )
+        Self::start_at(&env::current_exe()?.with_file_name(HOST_EXE), size, capture)
     }
     fn start_at(exe: &Path, (w, h): (u32, u32), capture: Capture) -> io::Result<Self> {
-        if !exe.is_file() || !exe.with_file_name("webview2.paths").is_file() {
+        if !exe.is_file() || !exe.with_file_name(HOST_PATHS).is_file() {
             return Err(bad(
                 "Browser host missing. Run scripts/Build-Browser.ps1 first.",
             ));
@@ -254,7 +252,8 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/release/terminal-browser-host.exe")
+                    .join("target/release")
+                    .join(HOST_EXE)
             })
     }
     #[test]

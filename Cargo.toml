@@ -1,7 +1,14 @@
 [package]
-name = "kitty-probe"
+name = "takumi-terminal-browser"
 version = "0.1.0"
 edition = "2024"
+description = "Takumi Terminal Browser for Windows, using WebView2, Kitty Graphics, and Sixel"
+license = "MIT"
+readme = "README.md"
 publish = false
+
+[[bin]]
+name = "ttb"
+path = "src/main.rs"
 
 [dependencies]

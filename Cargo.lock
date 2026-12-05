@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "kitty-probe"
+name = "takumi-terminal-browser"
 version = "0.1.0"

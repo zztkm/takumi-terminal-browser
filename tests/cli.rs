@@ -7,12 +7,31 @@ use std::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kitty-probe"))
+    Command::new(env!("CARGO_BIN_EXE_ttb"))
         .creation_flags(CREATE_NO_WINDOW)
         .args(args)
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+#[test]
+fn help_uses_ttb_for_the_browser_and_probes() {
+    let root = run(&["--help"]);
+    assert!(root.status.success());
+    let help = String::from_utf8(root.stdout).unwrap();
+    assert!(help.starts_with("Takumi Terminal Browser (TTB)"));
+    assert!(help.lines().any(|line| line.starts_with("ttb browse ")));
+
+    for subcommand in ["browse", "bench", "compare", "scroll"] {
+        let r = run(&[subcommand, "--help"]);
+        assert!(r.status.success());
+        assert!(
+            String::from_utf8(r.stdout)
+                .unwrap()
+                .starts_with(&format!("ttb {subcommand} "))
+        );
+    }
 }
 
 #[test]

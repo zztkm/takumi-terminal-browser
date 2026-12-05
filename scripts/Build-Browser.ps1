@@ -23,8 +23,8 @@ try{
     if($LASTEXITCODE){throw 'Rust build failed'}
     $target=cargo metadata --no-deps --offline --format-version 1 | ConvertFrom-Json
     $bin=Join-Path $target.target_directory 'release'
-    & $csc /nologo /warn:4 /warnaserror+ /platform:x64 /optimize+ /target:exe "/out:$bin\terminal-browser-host.exe" "/reference:$core" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll browser\WebHost.cs
+    & $csc /nologo /warn:4 /warnaserror+ /platform:x64 /optimize+ /target:exe "/out:$bin\ttb-webview2-host.exe" "/reference:$core" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll browser\WebHost.cs
     if($LASTEXITCODE){throw 'WebView2 bridge build failed (use a recent .NET Framework WebView2 SDK)'}
-    [IO.File]::WriteAllLines("$bin\webview2.paths",[string[]]@($core,$native))
-    Write-Output "Built $bin\kitty-probe.exe browse (WebView2 SDK $([Reflection.AssemblyName]::GetAssemblyName($core).Version))"
+    [IO.File]::WriteAllLines("$bin\ttb-webview2.paths",[string[]]@($core,$native))
+    Write-Output "Built $bin\ttb.exe browse (WebView2 SDK $([Reflection.AssemblyName]::GetAssemblyName($core).Version))"
 }finally{Pop-Location}

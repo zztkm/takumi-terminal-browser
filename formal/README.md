@@ -18,7 +18,7 @@
 Push-Location formal
 lean --run Keys.lean key-traces.txt
 Pop-Location
-cargo test --locked --offline --bin kitty-probe browser::keys::tests
+cargo test --locked --offline --bin ttb browser::keys::tests
 ```
 
 両側は同じ [key-traces.txt](key-traces.txt) を先頭から再生し、各イベントの操作・次の状態・下書き長、および確定時の文字列を期待値と比較します。Rust 側ではさらに通常状態・Vim 無効で全 65,536 code unit の単発入力を検査します。

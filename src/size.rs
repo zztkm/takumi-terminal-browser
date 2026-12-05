@@ -1,4 +1,4 @@
-use kitty_probe::response::Reply;
+use takumi_terminal_browser::response::Reply;
 pub type Pair = (u32, u32);
 #[derive(Default)]
 pub struct Sizes {
