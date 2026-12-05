@@ -45,6 +45,10 @@ fn rle(out: &mut String, mut mask: &[u8]) {
 /// Emit a single self-contained DCS. Every pixel is painted (P2=1 leaves only
 /// the padding in the final six-row band transparent). No alpha or dithering.
 pub fn encode(width: u32, height: u32, rgb: &[u8]) -> io::Result<String> {
+    encode_bounded(width, height, rgb, MAX_WIRE)
+}
+
+fn encode_bounded(width: u32, height: u32, rgb: &[u8], budget: usize) -> io::Result<String> {
     if rgb_len(width, height) != Some(rgb.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -95,13 +99,42 @@ pub fn encode(width: u32, height: u32, rgb: &[u8]) -> io::Result<String> {
             let mask = &mut masks[i * width..i * width + end[i]];
             rle(&mut out, mask);
             mask.fill(0);
-            if out.len() > MAX_WIRE - 2 {
+            if out.len() + 2 > budget {
                 return Err(io::Error::other("Sixel frame exceeds output budget"));
             }
         }
     }
     out.push_str("\x1b\\");
     Ok(out)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn rgb_size_budget() {
+        let (w, h): (u32, u32) = kani::any();
+        let area = u64::from(w) * u64::from(h);
+        let valid = w <= 4096 && h <= 4096 && area != 0 && area <= 8_294_400;
+        if let Some(n) = rgb_len(w, h) {
+            assert!(valid && n as u64 == area * 3);
+        } else {
+            assert!(!valid);
+        }
+        kani::cover!(area == 8_294_400 && valid, "exact area limit");
+        kani::cover!(!valid, "rejected dimensions");
+    }
+
+    #[kani::proof]
+    fn palette_index_in_bounds() {
+        let pixel: [u8; 3] = kani::any();
+        let i = usize::from(index(pixel));
+        assert!(i < COLORS);
+        let (r, g, b) = definition(i);
+        assert!(r <= 100 && g <= 100 && b <= 100);
+        kani::cover!(i == 239, "last palette slot");
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +151,15 @@ mod tests {
             encode(2, 7, &rgb).unwrap(),
             "\x1bP0;1;0q\"1;1;2;7#180;2;100;0;0#216;2;0;0;0#180~$#216?~-#180@$#216?@\x1b\\"
         );
+    }
+
+    #[test]
+    fn exact_wire_budget_includes_st() {
+        assert_eq!(MAX_WIRE, 25_165_824); // 24 MiB
+        let rgb = [0; 21];
+        let frame = encode(1, 7, &rgb).unwrap();
+        assert_eq!(encode_bounded(1, 7, &rgb, frame.len()).unwrap(), frame);
+        assert!(encode_bounded(1, 7, &rgb, frame.len() - 1).is_err());
     }
 
     #[test]

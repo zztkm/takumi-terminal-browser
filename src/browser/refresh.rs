@@ -101,6 +101,21 @@ mod tests {
     }
 
     #[test]
+    fn kitty_grace_expires_at_deadline_and_full_redraw_resets_it() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.polled(t, t + ms(10), false, true);
+        c.polled(t + ms(200), t + ms(210), false, false);
+        assert_eq!(c.next, t + ms(300));
+
+        c.polled(t + ms(300), t + ms(310), false, true);
+        c.redrawn(t + ms(320), false);
+        assert_eq!(c.next, t + ms(420));
+        c.polled(c.next, c.next, false, false);
+        assert_eq!(c.next, t + ms(520));
+    }
+
+    #[test]
     fn sixel_keeps_its_post_capture_wait() {
         let t = Instant::now();
         let mut c = RefreshClock::new(Graphics::Sixel, t);

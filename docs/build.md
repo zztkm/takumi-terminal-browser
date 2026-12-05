@@ -35,6 +35,7 @@ Expand-Archive -LiteralPath .\target\webview2-sdk.zip -DestinationPath .\target\
 
 ```powershell
 cargo build --release --locked --offline
+cargo fetch --locked --target x86_64-pc-windows-msvc  # テスト依存が未取得の場合のみ
 cargo test --locked --offline
 ```
 

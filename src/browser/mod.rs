@@ -407,6 +407,9 @@ impl Screen {
         if painted {
             let sending = Instant::now();
             let bytes = self.draw(g, &f)?;
+            // A refresh may restore a full image after show() cleared it on a
+            // host error. Future patches must use that newly painted base.
+            self.has_image = true;
             if self.trace_frames {
                 let kind = match (self.graphics, &f.patch) {
                     (Graphics::Kitty, Some(_)) => "patch",

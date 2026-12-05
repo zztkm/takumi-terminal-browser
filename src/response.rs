@@ -84,6 +84,11 @@ fn csi(body: &[u8], final_byte: u8) -> Reply {
     }
 }
 
+const MAX_PENDING: usize = 1024;
+
+/// Byte-at-a-time parser for 7-bit Kitty APC and the CSI replies listed in
+/// `Reply`. At most 1024 bytes are retained, excluding a terminating byte
+/// that can be handled without buffering it.
 #[derive(Default)]
 pub struct Parser {
     pending: Vec<u8>,
@@ -99,7 +104,7 @@ impl Parser {
             // In APC, ESC may start ST. Else ESC resynchronizes after partial input.
             if !self.pending.starts_with(b"\x1b_G")
                 || self.pending.ends_with(b"\x1b")
-                || self.pending.len() >= 1024
+                || self.pending.len() >= MAX_PENDING
             {
                 self.pending.clear();
             }
@@ -109,10 +114,8 @@ impl Parser {
         if self.pending.is_empty() {
             return None;
         }
-        if self.pending.len() >= 1024 {
-            self.pending.clear();
-            return Some(Reply::Malformed);
-        }
+        // A terminator (or a restart from an ESC already buffered) need not
+        // fit in the buffer. Enforce the limit only if we will append below.
         if self.pending.starts_with(b"\x1b_G") && self.pending.ends_with(b"\x1b") {
             if b == b'\\' {
                 let reply =
@@ -137,6 +140,10 @@ impl Parser {
                 self.pending.clear();
                 return Some(Reply::Other);
             }
+        }
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.clear();
+            return Some(Reply::Malformed);
         }
         self.pending.push(b);
         None
@@ -185,6 +192,104 @@ mod tests {
         let mut p = Parser::default();
         assert_eq!(parse(&mut p,b"\x1b[4;600;800t\x1b[6;16;8t\x1b[8;40;80t\x1b[4;0;9t\x1b[4;4294967296;9t\x1b_Gi=0;OK\x1b\\\x1b_Gi=1,i=2;oops\x1b\\"),
             [Reply::AreaPixels(800,600),Reply::CellPixels(8,16),Reply::Cells(80,40),Reply::Malformed,Reply::Malformed,Reply::Malformed,Reply::Malformed]);
+    }
+
+    #[test]
+    fn unrelated_csi_is_not_a_primary_attributes_reply() {
+        let mut p = Parser::default();
+        for bytes in [
+            b"\x1b[c".as_slice(),
+            b"\x1b[?c",
+            b"\x1b[?;1c",
+            b"\x1b[?1;?2c",
+            b"\x1b[1;2c",
+        ] {
+            assert_eq!(parse(&mut p, bytes), [Reply::Other], "{bytes:?}");
+            assert_eq!(p.pending_len(), 0);
+        }
+    }
+
+    #[test]
+    fn ids_require_positive_ascii_decimal() {
+        let mut p = Parser::default();
+        for fields in [
+            "i=+1",
+            "i= 1",
+            "i=4294967296",
+            "i=1,I=0",
+            "i=1,p=0",
+            "i=1,r=0",
+            "p=1",
+        ] {
+            let apc = format!("\x1b_G{fields};OK\x1b\\");
+            assert_eq!(
+                parse(&mut p, apc.as_bytes()),
+                [Reply::Malformed],
+                "{fields}"
+            );
+            assert_eq!(p.pending_len(), 0);
+        }
+    }
+
+    #[test]
+    fn restarts_after_torn_sequences_and_rejects_non_protocol_bytes() {
+        let mut p = Parser::default();
+        for prefix in [b"\x1b[8;1;".as_slice(), b"\x1b_Gi=1;OK\x1b", b"\x1b_"] {
+            assert!(parse(&mut p, prefix).is_empty());
+            assert_eq!(parse(&mut p, b"\x1b[8;24;80t"), [Reply::Cells(80, 24)]);
+            assert_eq!(p.pending_len(), 0);
+        }
+        for bytes in [
+            b"\x1bO".as_slice(),
+            b"\x1b_Z",
+            b"\x1b[8;\0",
+            b"\x1b_Gi=1;A\x7f",
+        ] {
+            assert_eq!(parse(&mut p, bytes), [Reply::Other], "{bytes:?}");
+            assert_eq!(p.pending_len(), 0);
+        }
+    }
+
+    #[test]
+    fn exact_pending_limit_and_resync() {
+        let mut p = Parser::default();
+        let mut at_limit = b"\x1b_Gi=42;".to_vec();
+        at_limit.resize(1023, b'x');
+        assert!(parse(&mut p, &at_limit).is_empty());
+        assert_eq!(p.push(0x1b), None);
+        assert_eq!(p.pending_len(), 1024);
+        assert_eq!(
+            p.push(b'\\'),
+            Some(Reply::Graphics {
+                image: NonZeroU32::new(42).unwrap(),
+                placement: None,
+                frame: None,
+                message: "x".repeat(1015),
+            })
+        );
+        assert_eq!(p.pending_len(), 0);
+
+        assert!(parse(&mut p, &at_limit).is_empty());
+        assert_eq!(parse(&mut p, b"\x1b[8;9;12t"), [Reply::Cells(12, 9)]);
+        assert_eq!(p.pending_len(), 0);
+
+        at_limit.push(b'x');
+        assert!(parse(&mut p, &at_limit).is_empty());
+        assert_eq!(p.push(b'x'), Some(Reply::Malformed));
+        assert_eq!(p.pending_len(), 0);
+
+        // A full, unterminated APC must leave room for a fresh ESC.
+        assert!(parse(&mut p, &at_limit).is_empty());
+        assert_eq!(p.push(0x1b), None);
+        assert!(p.pending_len() <= 1024);
+        assert_eq!(parse(&mut p, b"[8;9;12t"), [Reply::Cells(12, 9)]);
+
+        at_limit.clear();
+        at_limit.extend_from_slice(b"\x1b[?");
+        at_limit.resize(1024, b'1');
+        assert!(parse(&mut p, &at_limit).is_empty());
+        assert_eq!(p.push(b'c'), Some(Reply::PrimaryAttributes));
+        assert_eq!(p.pending_len(), 0);
     }
 
     #[test]

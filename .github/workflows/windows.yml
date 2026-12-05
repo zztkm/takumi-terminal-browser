@@ -18,12 +18,18 @@ jobs:
           persist-credentials: false
       - name: Set up Rust stable (x64 MSVC)
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
           rustup default stable-x86_64-pc-windows-msvc
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: Fetch locked test dependencies
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Check Clippy
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
       - name: Run Rust tests
-        run: cargo test --locked --offline
+        run: cargo test --locked --offline --all-targets
       - name: Build browser with the official WebView2 SDK
         run: |
           $version = '1.0.3485.44'

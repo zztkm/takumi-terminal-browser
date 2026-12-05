@@ -85,6 +85,15 @@ pub fn transfer(
     direct(&keys, data, replies, false, send)
 }
 
+fn patch_len((x, y): (u32, u32), (w, h): (u32, u32)) -> Option<usize> {
+    x.checked_add(w)?;
+    y.checked_add(h)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
+}
+
 /// Edit the existing root frame in source pixel coordinates; no frame creation,
 /// blending, placement changes or animation playback.
 pub fn patch_rgba(
@@ -95,14 +104,7 @@ pub fn patch_rgba(
     replies: Replies,
     send: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<usize> {
-    let size = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4));
-    if data.is_empty()
-        || size != Some(data.len())
-        || x.checked_add(w).is_none()
-        || y.checked_add(h).is_none()
-    {
+    if patch_len((x, y), (w, h)) != Some(data.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid RGBA patch",
@@ -161,6 +163,34 @@ pub fn delete(id: Id, placement: Option<Id>) -> String {
         None => format!("d=I,i={id}"),
     };
     apc(&format!("a=d,{target},q=2"), "")
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn patch_geometry_and_byte_count() {
+        let (x, y, w, h): (u32, u32, u32, u32) = kani::any();
+        let len = patch_len((x, y), (w, h));
+        let bytes = u128::from(w) * u128::from(h) * 4;
+        let axis_limit = u64::from(u32::MAX);
+        let fits = bytes != 0
+            && bytes <= usize::MAX as u128
+            && u64::from(x) + u64::from(w) <= axis_limit
+            && u64::from(y) + u64::from(h) <= axis_limit;
+        if let Some(n) = len {
+            assert!(fits && n as u128 == bytes);
+        } else {
+            assert!(!fits);
+        }
+        kani::cover!(len.is_some(), "nonempty representable patch");
+        kani::cover!(bytes > usize::MAX as u128, "byte-length overflow");
+        kani::cover!(
+            u64::from(y) + u64::from(h) > axis_limit,
+            "bottom-edge overflow"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +284,34 @@ mod tests {
         );
         assert!(patch_rgba(ID, (0, 0), (1, 2), &[0; 4], Replies::Quiet, |_| panic!()).is_err());
     }
+    #[test]
+    fn patch_requires_nonempty_pixels_and_representable_edges() {
+        for (origin, size, data) in [
+            ((0, 0), (0, 1), &[][..]),
+            ((0, 0), (1, 0), &[]),
+            ((0, u32::MAX), (1, 1), &[0; 4]),
+        ] {
+            let e = patch_rgba(ID, origin, size, data, Replies::Quiet, |_| {
+                panic!("unexpected write")
+            })
+            .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+        let last = u32::MAX - 1;
+        assert_eq!(
+            patch_rgba(
+                ID,
+                (last, last),
+                (1, 1),
+                &[0; 4],
+                Replies::Quiet,
+                |_| Ok(())
+            )
+            .unwrap(),
+            1
+        );
+    }
+
     #[test]
     fn rejects_bad_lengths_before_output() {
         for p in [

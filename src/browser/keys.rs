@@ -97,6 +97,12 @@ impl State {
             }
             return text_byte(key).map_or(Ignore, |ch| Text(ch, repeat.min(TEXT_BURST as u16)));
         }
+        // The console can report these editing keys with UnicodeChar=0.
+        // Normalize only that case so character-only input retains its meaning.
+        let unit = match (unit, virtual_key) {
+            (0, 8 | 13) => virtual_key,
+            _ => unit,
+        };
         if let Self::Address(s) = self {
             if escape {
                 *self = Self::Normal;
@@ -209,6 +215,78 @@ mod tests {
         );
         assert_eq!(state.press(false, key(27, 1)), Effect::EndText);
         assert_eq!(state, State::Normal);
+    }
+
+    #[test]
+    fn printable_burst_ignores_zero_repeat_and_modified_keys() {
+        assert_eq!(text_byte(key(u16::from(b'x'), 1)), Some(b'x'));
+        assert_eq!(text_byte(key(u16::from(b'x'), 0)), None);
+        assert_eq!(
+            text_byte(KeyPress {
+                modifiers: 0x08,
+                ..key(u16::from(b'x'), 1)
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn native_enter_and_backspace_without_a_code_unit() {
+        let native = |virtual_key, repeat| KeyPress {
+            virtual_key,
+            ..key(0, repeat)
+        };
+        let mut state = State::Normal;
+        assert_eq!(state.press(false, native(13, 1)), Effect::Command("follow"));
+        assert_eq!(
+            state.press(true, key(u16::from(b'o'), 1)),
+            Effect::ShowAddress
+        );
+        assert_eq!(
+            state.press(true, key(u16::from(b'x'), 4)),
+            Effect::ShowAddress
+        );
+        assert_eq!(state.press(true, native(8, 2)), Effect::ShowAddress);
+        assert_eq!(state.press(true, native(13, 1)), Effect::Open("xx".into()));
+        assert_eq!(state, State::Normal);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn draft_matches_bounded_byte_model(
+            ops in proptest::collection::vec((33u8..=126, proptest::prop_oneof![0..32u16, 4094..4098u16, proptest::prelude::Just(u16::MAX)], 0..5u8), 0..80),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let mut state = State::Normal;
+            assert_eq!(state.press(true, key(111, 1)), Effect::ShowAddress);
+            let mut model = Vec::new();
+            for (byte, count, action) in ops {
+                let mut input = key(u16::from(byte), count);
+                match action {
+                    0 => (), // printable ASCII
+                    1 => input.unit = 8,
+                    2 => input.unit = 127,
+                    3 => { input.unit = 0; input.virtual_key = 8; }
+                    _ => input.unit = 0x3042, // not ASCII
+                }
+                let effect = state.press(true, input);
+                if count == 0 || action == 4 {
+                    prop_assert_eq!(effect, Effect::Ignore);
+                } else {
+                    prop_assert_eq!(effect, Effect::ShowAddress);
+                    if action == 0 {
+                        model.resize((model.len() + usize::from(count)).min(4096), byte);
+                    } else {
+                        for _ in 0..count {
+                            if model.pop().is_none() { break; }
+                        }
+                    }
+                }
+                prop_assert!(matches!(&state, State::Address(s) if s.as_bytes() == model));
+            }
+            prop_assert_eq!(state.press(true, key(13, 1)), Effect::Open(String::from_utf8(model).unwrap()));
+            prop_assert_eq!(state, State::Normal);
+        }
     }
 
     // Same event stream and expected observations are consumed by formal/Keys.lean.

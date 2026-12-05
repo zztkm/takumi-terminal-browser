@@ -12,3 +12,10 @@ name = "ttb"
 path = "src/main.rs"
 
 [dependencies]
+
+[dev-dependencies]
+base64 = "=0.22.1"
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -39,7 +39,7 @@ URL を省略すると、ネット接続不要の同梱ホームが開きます�
 
 ## 開発・検証
 
-- [コントリビュートとテスト](CONTRIBUTING.md)
+- [コントリビュートとテスト](CONTRIBUTING.md) · [Rust の検証結果と再現手順](docs/rust-verification.md)
 - [構成と FFI の境界](docs/architecture.md)
 - [Kitty Graphics / Sixel の検証コマンドと再現手順](docs/graphics-probes.md)（WebView2 不要）
 - [部分更新と転送方式の比較](docs/rendering-decision.md) · [30 fps スクロールの実験](docs/scroll-30fps.md)（合成画像による試験で、ブラウザのフレームレートではありません）

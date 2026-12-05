@@ -7,11 +7,15 @@
 Windows x64 MSVC の Rust 環境で実行します。
 
 ```powershell
+cargo fetch --locked  # 初回、および Cargo.lock が変わったときのみ
 cargo fmt --all -- --check
-cargo test --locked --offline
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo test --locked --offline --all-targets
 ```
 
 ブラウザを変更したら、[ソースからのビルド](docs/build.md)と [WebView2 のテスト](docs/browser.md#新しい端末を開かずにテストする)も確認してください。GitHub Actions は Rust の通常テストと、公式 SDK を使ったブラウザのビルドを行います。WebView2 の実行テストや、Rex / Windows Terminal の実画面検証は CI には含まれません。
+
+プロパティテストは通常テストに含まれます。Mutation Testing、Kani、Miri、Fuzz の実行は任意です。[検証結果と再現コマンド](docs/rust-verification.md)を参照してください。
 
 ## 不具合報告に添える情報
 

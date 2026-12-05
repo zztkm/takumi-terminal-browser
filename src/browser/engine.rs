@@ -563,6 +563,10 @@ mod tests {
         );
         assert_eq!(f.image, payload);
         assert!(read_frame(&mut packet.as_slice(), Capture::Png).is_err());
+        let mut all_flags = packet;
+        all_flags[12] = 7;
+        let f = read_frame(&mut all_flags.as_slice(), Capture::Damage).unwrap();
+        assert!(f.edit_ready && f.notice && f.patch.is_some());
         for bad in [
             make([800, 500, 799, 499, 0, 1], &payload),
             make([800, 500, 800, 499, 1, 1], &payload),
@@ -591,6 +595,144 @@ mod tests {
         assert_eq!(e.request("resize 320x180")?.size, Some((320, 180)));
         assert!(e.request("open file:///C:/")?.image.is_empty());
         Ok(())
+    }
+
+    fn packet(magic: &[u8; 4], flags: u32, status: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = magic.to_vec();
+        out.extend((status.len() as u32).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend(status);
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn both_host_artifacts_are_required() -> io::Result<()> {
+        let dir = Workspace::new()?;
+        let exe = dir.0.join(HOST_EXE);
+        let paths = dir.0.join(HOST_PATHS);
+        for present in [&exe, &paths] {
+            fs::write(present, b"test placeholder")?;
+            match Engine::start_at(&exe, (1, 1), Capture::Png) {
+                Err(e) => assert!(e.to_string().contains("Browser host missing")),
+                Ok(_) => panic!("accepted an incomplete host installation"),
+            }
+            fs::remove_file(present)?;
+        }
+        let path = dir.0.clone();
+        drop(dir);
+        if path.exists() {
+            fs::remove_dir_all(path)?; // Clean up even when testing a no-op Drop.
+            panic!("temporary profile was not removed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_rejections_do_not_read_a_body() {
+        for (text_len, data_len, flags) in [
+            (4097u32, 1u32, 0u32),
+            (1, 40 * 1024 * 1024 + 1, 0),
+            (1, 0, 8),
+            (1, 25, 4),
+        ] {
+            let mut bytes = b"RBW8".to_vec();
+            for word in [text_len, data_len, flags] {
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(b"unread");
+            let mut cursor = io::Cursor::new(bytes);
+            assert!(read_frame(&mut cursor, Capture::Rgb).is_err());
+            assert_eq!(cursor.position(), 16);
+        }
+
+        // Read the status before any allocation for the body. A header at
+        // the exact limit is legal, but this packet ends before its status.
+        let mut header = b"RBW7".to_vec();
+        for word in [4096u32, 41_943_040, 3] {
+            header.extend(word.to_le_bytes());
+        }
+        assert_eq!(
+            read_frame(&mut header.as_slice(), Capture::Png)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn rgb_and_patch_metadata_are_not_optional() {
+        for (mode, data, capture, delta) in [
+            (b"RBW8", 1..8, Capture::Rgb, 0),
+            (b"RBW9", 0..25, Capture::Damage, 4),
+        ] {
+            for n in data {
+                let bytes = packet(mode, delta, b"", &vec![0; n]);
+                assert!(
+                    read_frame(&mut bytes.as_slice(), capture).is_err(),
+                    "{mode:?} {n}"
+                );
+            }
+        }
+        // A length shorter than the metadata must be rejected *before* a
+        // read_exact(8) could enter the next packet.
+        let mut undersized = packet(b"RBW8", 0, b"", &[0; 7]);
+        undersized.extend(packet(b"RBW8", 0, b"next", b""));
+        let mut cursor = io::Cursor::new(undersized);
+        assert!(read_frame(&mut cursor, Capture::Rgb).is_err());
+        assert_eq!(cursor.position(), 16);
+
+        // Bottom-edge checks are independent of the right edge and include overflow.
+        for y in [500, u32::MAX] {
+            let mut data: Vec<_> = [800u32, 500, 799, y, 1, 1]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            data.extend([1, 2, 3, 4]);
+            let bytes = packet(b"RBW9", 4, b"", &data);
+            assert!(read_frame(&mut bytes.as_slice(), Capture::Damage).is_err());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn rgb_frames_preserve_boundaries_under_fragmentation(
+            w in 1..=12u32, h in 1..=11u32, rgb in proptest::array::uniform3(proptest::prelude::any::<u8>()),
+            status in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+            flags in 0..4u32, granularity in 1..24usize, cut_seed in proptest::prelude::any::<usize>(),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            struct Fragments<'a>(&'a [u8], usize);
+            impl Read for Fragments<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let n = buf.len().min(self.1);
+                    self.0.read(&mut buf[..n])
+                }
+            }
+
+            let pixels = rgb.repeat((w * h) as usize);
+            let mut data = w.to_le_bytes().to_vec();
+            data.extend(h.to_le_bytes());
+            data.extend_from_slice(&pixels);
+            let mut encoded = packet(b"RBW8", flags, &status, &data);
+            let cut = cut_seed % encoded.len();
+            prop_assert!(read_frame(&mut Fragments(&encoded[..cut], granularity), Capture::Rgb).is_err());
+
+            encoded.extend(packet(b"RBW8", 2, b"second", b""));
+            let mut fragmented = Fragments(&encoded, granularity);
+            let frame = read_frame(&mut fragmented, Capture::Rgb)?;
+            prop_assert_eq!(frame.size, Some((w,h)));
+            prop_assert_eq!(frame.image, pixels);
+            prop_assert_eq!(frame.status, String::from_utf8_lossy(&status).into_owned());
+            prop_assert_eq!(frame.edit_ready, flags & 1 != 0);
+            prop_assert_eq!(frame.notice, flags & 2 != 0);
+            prop_assert!(frame.patch.is_none());
+            let next = read_frame(&mut fragmented, Capture::Rgb)?;
+            prop_assert_eq!(next.status, "second");
+            prop_assert!(next.image.is_empty() && next.size.is_none() && fragmented.0.is_empty());
+        }
     }
 
     #[test]
