@@ -13,22 +13,22 @@ Rex や Windows Terminal のペイン内で Web ページを開く、Windows 向
 
 ## インストール
 
-Windows 11 x64 で [GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases) の **Assets** から `ttb-windows-x64.zip` をダウンロードし、ZIP 全体を展開してください。[Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) が未導入の場合は、別途インストールしてください。配布 ZIP の利用に Rust や WebView2 SDK のインストールは不要です。
+Windows 11 x64 で [GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases) の **Assets** から `ttb-windows-x64.zip` をダウンロードします。ZIP 全体を専用フォルダーに展開し、`ttb.exe` のあるフォルダーをユーザーの `PATH` に追加してください。[Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) が未導入の場合は、別途インストールしてください。Rust や WebView2 SDK のインストールは不要です。
 
 ## 起動
 
-Rex または Windows Terminal の専用ペインで、展開先に移動して実行します。
+`PATH` を変更したら Rex または Windows Terminal を再起動してください。以降は任意のディレクトリから実行できます。
 
 ```powershell
-.\ttb.exe browse                   # Rex
-.\ttb.exe browse --graphics sixel  # Windows Terminal
+ttb browse                   # Rex
+ttb browse --graphics sixel  # Windows Terminal
 ```
 
 URL を省略すると、ネット接続不要の同梱ホームが開きます。別のページを開くには最後に HTTP(S) URL を渡します。
 
 ```powershell
-.\ttb.exe browse https://example.org/
-.\ttb.exe browse --graphics sixel https://example.org/
+ttb browse https://example.org/
+ttb browse --graphics sixel https://example.org/
 ```
 
 - 左クリックでリンクを開き、ホイールでスクロールします。`Tab` / `Shift+Tab` でフォーカスを移動し、`Enter` でリンクやボタンを押します。
@@ -39,12 +39,12 @@ URL を省略すると、ネット接続不要の同梱ホームが開きます�
 
 ## 更新
 
-GitHub Releases の ZIP からインストールした場合は、起動中の TTB ブラウザを閉じて、展開先で次のコマンドを実行します。
+GitHub Releases の ZIP からインストールした場合は、起動中の TTB ブラウザを閉じて、次のコマンドを実行します。
 
 ```powershell
-.\ttb.exe self update --check
-.\ttb.exe self update
-.\ttb.exe --version
+ttb self update --check
+ttb self update
+ttb --version
 ```
 
 `--check` は更新の有無を表示するだけで、ZIP のダウンロードやファイルの変更は行いません。正式版は正式版のみ、開発版はプレリリースも更新対象にします。通常起動時は更新を確認しません。

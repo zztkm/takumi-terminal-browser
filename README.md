@@ -8,13 +8,13 @@ TTB is an experimental browser for Windows that displays web pages in a terminal
 
 ## Getting started
 
-On Windows 11 x64, download `ttb-windows-x64.zip` from the **Assets** section of [GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases) and extract the entire archive. Make sure the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) is installed. The ZIP does not require Rust or a separate SDK installation.
+On Windows 11 x64, download `ttb-windows-x64.zip` from the **Assets** section of [GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases). Extract the entire archive to a dedicated folder and add the folder containing `ttb.exe` to your user `PATH`. Make sure the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) is installed. You don't need Rust or a separate SDK installation.
 
-Open Rex or Windows Terminal, change to the extracted folder, and run:
+Restart Rex or Windows Terminal after changing `PATH`, then run TTB from any directory:
 
 ```powershell
-.\ttb.exe browse                   # Rex (Kitty Graphics, the default)
-.\ttb.exe browse --graphics sixel  # Windows Terminal (experimental)
+ttb browse                   # Rex (Kitty Graphics, the default)
+ttb browse --graphics sixel  # Windows Terminal (experimental)
 ```
 
 TTB doesn't detect your terminal automatically. Append an HTTP or HTTPS URL to open it; otherwise TTB opens the bundled offline home page. Press `Ctrl+C` to quit. Run `ttb browse --help` for options.
@@ -23,12 +23,12 @@ TTB is not a general-purpose browser. It does not support IME input, authenticat
 
 ## Updating
 
-For an installation extracted from GitHub Releases, close any running TTB browser sessions and run these commands from the extracted folder:
+For an installation from GitHub Releases, close any running TTB browser sessions and run:
 
 ```powershell
-.\ttb.exe self update --check
-.\ttb.exe self update
-.\ttb.exe --version
+ttb self update --check
+ttb self update
+ttb --version
 ```
 
 `--check` reports available updates without downloading the ZIP or changing files. Stable builds only consider stable releases; development builds also consider prereleases. TTB does not check for updates during normal startup.
