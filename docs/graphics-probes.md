@@ -1,6 +1,6 @@
 # Kitty Graphics・Sixel の検証コマンド
 
-`ttb` は [ターミナルブラウザ](../README.md) のほかに、Windows のターミナルで画像を**書けたか・描画されたか・返事を読めたか**を独立して確認するコマンドを備えています。これらのコマンドに WebView2 SDK / Runtime は不要です。
+`ttb` は [ターミナルブラウザ](../README.ja.md) のほかに、Windows のターミナルで画像を**書けたか・描画されたか・返事を読めたか**を独立して確認するコマンドを備えています。これらのコマンドに WebView2 SDK / Runtime は不要です。
 
 Windows 11 の Rex では RGB / RGBA / PNG・分割転送・再配置・差し替え・削除を実ウィンドウで確認しました。この環境では raw 化だけでは APC の返事を失い、`ENABLE_VIRTUAL_TERMINAL_INPUT` を加えると読めました。すべての conhost に共通する性質ではありません。[実機の画面・比較試験・バージョン](verification.md)を参照してください。
 

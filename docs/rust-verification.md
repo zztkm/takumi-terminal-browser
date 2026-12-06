@@ -20,7 +20,7 @@ Win32 キー・マウス → ttb の状態機械 ── コマンド ──→ C
 | 中 | キー reducer の通常／URL 下書き／編集中／終了。モード変更は明示操作かホスト応答。CLI 入力上限、URL 下書き最大 4,096 ASCII、貼り付けバースト制限。画面の計測は整合する標本だけ採用、更新クロックは単調時刻で駆動。 | [`keys`](../src/browser/keys.rs), [`refresh`](../src/browser/refresh.rs), [`browser`](../src/browser/mod.rs), [`Lean モデルの範囲`](../formal/README.md) |
 | 中 | 合成画像ベンチ。差分は直前の ACK 済みフレームを基準にし、スクロールは固定長リングで必要な両帯を保持。CLI 統合試験で stdout / stderr 分離と redirect 時の拒否を確認。 | [`compare`](../src/bench/compare.rs), [`scroll`](../src/bench/scroll.rs), [`CLI tests`](../tests/cli.rs) |
 
-期待値は [Kitty Graphics Protocol（direct / chunking / responses / animation frames）](https://sw.kovidgoyal.net/kitty/graphics-protocol/)、[RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)、[操作契約](../README.md)、[アーキテクチャ](architecture.md)、C# の wire 生成から取った。1024 byte は Kitty の要件ではなくアプリの**未完バッファ**制限。終端バイト自体はバッファ不要。ASCII の未知エスケープ／不完全シーケンスからの `Other` と `Malformed` の全分類、拡張 APC キー（`I` を含む）の網羅的サポート、8-bit CSI/APC は公開仕様としない。PNG の中身・Sixel の実装差（特に RLE と描画結果）はこのテストのオラクルの範囲外。
+期待値は [Kitty Graphics Protocol（direct / chunking / responses / animation frames）](https://sw.kovidgoyal.net/kitty/graphics-protocol/)、[RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)、[操作契約](../README.ja.md)、[アーキテクチャ](architecture.md)、C# の wire 生成から取った。1024 byte は Kitty の要件ではなくアプリの**未完バッファ**制限。終端バイト自体はバッファ不要。ASCII の未知エスケープ／不完全シーケンスからの `Other` と `Malformed` の全分類、拡張 APC キー（`I` を含む）の網羅的サポート、8-bit CSI/APC は公開仕様としない。PNG の中身・Sixel の実装差（特に RLE と描画結果）はこのテストのオラクルの範囲外。
 
 ## 発見・修正
 
