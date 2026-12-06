@@ -3,6 +3,7 @@ name: Windows CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -12,6 +13,8 @@ jobs:
   build-and-test:
     runs-on: windows-2022
     timeout-minutes: 15
+    outputs:
+      prerelease: ${{ steps.release-tag.outputs.prerelease }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -20,6 +23,17 @@ jobs:
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
           rustup default stable-x86_64-pc-windows-msvc
+      - name: Test release tag classification
+        run: ./tests/release-tag.ps1
+      - name: Validate release tag
+        id: release-tag
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
+          $version = ($metadata | ConvertFrom-Json).packages[0].version
+          $prerelease = ./scripts/is-prerelease.ps1 -Tag $env:GITHUB_REF_NAME -PackageVersion $version
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
@@ -30,11 +44,53 @@ jobs:
         run: cargo clippy --locked --offline --all-targets -- -D warnings
       - name: Run Rust tests
         run: cargo test --locked --offline --all-targets
-      - name: Build browser with the official WebView2 SDK
+      - name: Build and package with the official WebView2 SDK
         run: |
           $version = '1.0.3485.44'
           $package = 'microsoft.web.webview2'
           New-Item -ItemType Directory -Path .\target -Force | Out-Null
           Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -OutFile .\target\webview2-sdk.zip
           Expand-Archive -LiteralPath .\target\webview2-sdk.zip -DestinationPath .\target\webview2-sdk -Force
-          .\scripts\Build-Browser.ps1 -SdkRoot .\target\webview2-sdk
+          ./scripts/Build-Browser.ps1 -SdkRoot ./target/webview2-sdk -Package
+      - name: Verify portable ZIP
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'TTB distribution'
+          Expand-Archive -LiteralPath ./target/ttb-windows-x64.zip -DestinationPath $unpacked
+          $expected = @('ttb.exe', 'ttb-webview2-host.exe', 'Microsoft.Web.WebView2.Core.dll', 'WebView2Loader.dll',
+                        'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY.md', 'LICENSE.txt', 'NOTICE.txt')
+          $actual = (Get-ChildItem -LiteralPath $unpacked -Force).Name
+          if (Compare-Object $expected $actual -CaseSensitive) { throw 'Unexpected file layout in the portable ZIP' }
+          & (Join-Path $unpacked 'ttb.exe') browse --help
+      - name: Stage release asset
+        if: steps.release-tag.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ttb-windows-x64
+          path: target/ttb-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish Windows x64 release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ttb-windows-x64
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.build-and-test.outputs.prerelease }}
+        run: |
+          flags=(--verify-tag --generate-notes)
+          case "$PRERELEASE" in
+            true) flags+=(--prerelease) ;;
+            false) ;;
+            *) echo 'Missing or invalid release tag classification' >&2; exit 1 ;;
+          esac
+          gh release create "${flags[@]}" -- "$GITHUB_REF_NAME" ttb-windows-x64.zip

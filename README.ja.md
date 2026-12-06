@@ -11,20 +11,24 @@ Rex や Windows Terminal のペイン内で Web ページを開く、Windows 向
 | [Rex](https://www.superlogical.com/rex/) | Kitty Graphics | 既定。指定するなら `--graphics kitty` |
 | Windows Terminal | Sixel（試験実装） | `--graphics sixel` が必要 |
 
+## インストール
+
+Windows 11 x64 で [GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases) の **Assets** から `ttb-windows-x64.zip` をダウンロードし、ZIP 全体を展開してください。[Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) が未導入の場合は、別途インストールしてください。配布 ZIP の利用に Rust や WebView2 SDK のインストールは不要です。
+
 ## 起動
 
-Windows 11 x64、Rust MSVC、WebView2 SDK と Runtime が必要です。[ソースからのビルド手順](docs/build.md)で入手先とコマンドを案内しています。ビルド後、Rex または Windows Terminal の専用ペインで、リポジトリのルートから実行します。
+Rex または Windows Terminal の専用ペインで、展開先に移動して実行します。
 
 ```powershell
-.\target\release\ttb.exe browse                   # Rex
-.\target\release\ttb.exe browse --graphics sixel  # Windows Terminal
+.\ttb.exe browse                   # Rex
+.\ttb.exe browse --graphics sixel  # Windows Terminal
 ```
 
 URL を省略すると、ネット接続不要の同梱ホームが開きます。別のページを開くには最後に HTTP(S) URL を渡します。
 
 ```powershell
-.\target\release\ttb.exe browse https://example.org/
-.\target\release\ttb.exe browse --graphics sixel https://example.org/
+.\ttb.exe browse https://example.org/
+.\ttb.exe browse --graphics sixel https://example.org/
 ```
 
 - 左クリックでリンクを開き、ホイールでスクロールします。`Tab` / `Shift+Tab` でフォーカスを移動し、`Enter` でリンクやボタンを押します。
@@ -39,11 +43,11 @@ URL を省略すると、ネット接続不要の同梱ホームが開きます�
 
 ## 開発・検証
 
-- [コントリビュートとテスト](CONTRIBUTING.md) · [Rust の検証結果と再現手順](docs/rust-verification.md)
+- [ソースからのビルド手順](docs/build.md) · [コントリビュートとテスト](CONTRIBUTING.md) · [Rust の検証結果と再現手順](docs/rust-verification.md)
 - [構成と FFI の境界](docs/architecture.md)
 - [Kitty Graphics / Sixel の検証コマンドと再現手順](docs/graphics-probes.md)（WebView2 不要）
 - [部分更新と転送方式の比較](docs/rendering-decision.md) · [30 fps スクロールの実験](docs/scroll-30fps.md)（合成画像による試験で、ブラウザのフレームレートではありません）
 
 ## ライセンス
 
-本プロジェクトは [MIT ライセンス](LICENSE) です。WebView2 SDK・Runtime やターミナル本体は同梱しておらず、それぞれの利用条件が適用されます。[外部依存について](THIRD_PARTY.md)
+本プロジェクトは [MIT ライセンス](LICENSE) です。配布 ZIP に含まれる WebView2 SDK の DLL には Microsoft のライセンスが適用されます。Runtime やターミナル本体は同梱していません。[外部依存について](THIRD_PARTY.md)

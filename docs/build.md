@@ -29,7 +29,7 @@ Expand-Archive -LiteralPath .\target\webview2-sdk.zip -DestinationPath .\target\
 
 ## 起動・テスト
 
-[README の起動手順](../README.ja.md#起動)を参照してください。画面外で WebView2 を動かして確認するテストは [ブラウザの検証手順](browser.md#新しい端末を開かずにテストする)にあります。
+既定の出力先 `target\release` に移動して、[README の起動手順](../README.ja.md#起動)と同じコマンドを実行してください。画面外で WebView2 を動かして確認するテストは [ブラウザの検証手順](browser.md#新しい端末を開かずにテストする)にあります。GitHub Releases と同じ ZIP の作成・検証は [リリース手順](../RELEASING.md)を参照してください。
 
 ブラウザを使わずにグラフィックス検証コマンドだけを試す場合や、Rust の通常テストだけを実行する場合は、WebView2 SDK と Runtime は不要です。
 

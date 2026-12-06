@@ -13,6 +13,8 @@ use std::{
 
 const HOST_EXE: &str = "ttb-webview2-host.exe";
 const HOST_PATHS: &str = "ttb-webview2.paths";
+const CORE_DLL: &str = "Microsoft.Web.WebView2.Core.dll";
+const LOADER_DLL: &str = "WebView2Loader.dll";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
 #[derive(Clone, Copy)]
@@ -47,7 +49,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     };
     if &header[..4] != magic {
         return Err(bad(
-            "WebView2 host protocol mismatch; rebuild with scripts/Build-Browser.ps1",
+            "WebView2 host protocol mismatch; re-extract the release ZIP or rebuild with scripts/Build-Browser.ps1",
         ));
     }
     let delta = flags & 4 != 0;
@@ -165,9 +167,11 @@ impl Engine {
         Self::start_at(&env::current_exe()?.with_file_name(HOST_EXE), size, capture)
     }
     fn start_at(exe: &Path, (w, h): (u32, u32), capture: Capture) -> io::Result<Self> {
-        if !exe.is_file() || !exe.with_file_name(HOST_PATHS).is_file() {
+        let has_local_sdk =
+            exe.with_file_name(CORE_DLL).is_file() && exe.with_file_name(LOADER_DLL).is_file();
+        if !exe.is_file() || !(has_local_sdk || exe.with_file_name(HOST_PATHS).is_file()) {
             return Err(bad(
-                "Browser host missing. Run scripts/Build-Browser.ps1 first.",
+                "Browser host or SDK DLLs missing. Extract the full release ZIP or run scripts/Build-Browser.ps1.",
             ));
         }
         let dir = Workspace::new()?;
@@ -608,17 +612,27 @@ mod tests {
     }
 
     #[test]
-    fn both_host_artifacts_are_required() -> io::Result<()> {
+    fn incomplete_host_installations_are_rejected() -> io::Result<()> {
         let dir = Workspace::new()?;
         let exe = dir.0.join(HOST_EXE);
-        let paths = dir.0.join(HOST_PATHS);
-        for present in [&exe, &paths] {
-            fs::write(present, b"test placeholder")?;
-            match Engine::start_at(&exe, (1, 1), Capture::Png) {
-                Err(e) => assert!(e.to_string().contains("Browser host missing")),
-                Ok(_) => panic!("accepted an incomplete host installation"),
+        let incomplete: &[&[&str]] = &[
+            &[HOST_EXE],
+            &[HOST_PATHS],
+            &[HOST_EXE, CORE_DLL],
+            &[HOST_EXE, LOADER_DLL],
+            &[CORE_DLL, LOADER_DLL],
+        ];
+        for &files in incomplete {
+            for file in files {
+                fs::write(dir.0.join(file), b"test placeholder")?;
             }
-            fs::remove_file(present)?;
+            match Engine::start_at(&exe, (1, 1), Capture::Png) {
+                Err(e) => assert!(e.to_string().contains("Browser host or SDK DLLs missing")),
+                Ok(_) => panic!("accepted an incomplete host installation: {files:?}"),
+            }
+            for file in files {
+                fs::remove_file(dir.0.join(file))?;
+            }
         }
         let path = dir.0.clone();
         drop(dir);

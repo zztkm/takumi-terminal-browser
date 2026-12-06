@@ -25,7 +25,8 @@ use takumi_terminal_browser::{
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
 const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage] [--trace-frames] [--vim] [http(s)://URL]
-Build with scripts/Build-Browser.ps1. Default: Kitty (Rex), offline HTML home.
+Requires WebView2 Evergreen Runtime. Extract the full release ZIP or build with scripts/Build-Browser.ps1.
+Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 --kitty-damage enables experimental partial redraws on Rex. --trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.

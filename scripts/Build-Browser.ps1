@@ -1,7 +1,8 @@
-# Optional browser target. No downloads, installs, registry writes or copying VS DLLs.
-# -SdkRoot accepts an already unpacked official Microsoft.Web.WebView2 NuGet package.
-param([string]$SdkRoot)
+# Optional browser target. No downloads, installs or registry writes.
+# -Package creates a portable Windows x64 ZIP and requires the official NuGet SDK.
+param([string]$SdkRoot, [switch]$Package)
 $ErrorActionPreference='Stop'
+if($Package -and !$SdkRoot){throw '-Package requires -SdkRoot pointing at the unpacked official Microsoft.Web.WebView2 NuGet package.'}
 $repo=(Resolve-Path "$PSScriptRoot\..").Path
 if($SdkRoot){
     $sdk=(Resolve-Path $SdkRoot).Path
@@ -16,15 +17,35 @@ if($SdkRoot){
     }}
 }
 if(!$core -or !(Test-Path $core) -or !(Test-Path "$native\WebView2Loader.dll")){throw 'No suitable WebView2 SDK. Supply -SdkRoot pointing at an existing Microsoft.Web.WebView2 SDK. The runtime alone is not the SDK.'}
+$targetArgs=@()
+$profileDir='release'
+if($Package){
+    $sdkNotices=@("$sdk\LICENSE.txt", "$sdk\NOTICE.txt")
+    foreach($file in $sdkNotices){
+        if(!(Test-Path -LiteralPath $file -PathType Leaf)){throw "Missing SDK redistribution document: $file"}
+    }
+    $targetArgs=@('--target', 'x86_64-pc-windows-msvc')
+    $profileDir='x86_64-pc-windows-msvc\release'
+}
 $csc="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 Push-Location $repo
 try{
-    cargo build --release --locked --offline
+    cargo build --release --locked --offline @targetArgs
     if($LASTEXITCODE){throw 'Rust build failed'}
-    $target=cargo metadata --no-deps --offline --format-version 1 | ConvertFrom-Json
-    $bin=Join-Path $target.target_directory 'release'
+    $metadata=cargo metadata --locked --no-deps --offline --format-version 1
+    if($LASTEXITCODE){throw 'Cargo metadata failed'}
+    $target=($metadata | ConvertFrom-Json).target_directory
+    $bin=Join-Path $target $profileDir
     & $csc /nologo /warn:4 /warnaserror+ /platform:x64 /optimize+ /target:exe "/out:$bin\ttb-webview2-host.exe" "/reference:$core" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll browser\WebHost.cs
     if($LASTEXITCODE){throw 'WebView2 bridge build failed (use a recent .NET Framework WebView2 SDK)'}
-    [IO.File]::WriteAllLines("$bin\ttb-webview2.paths",[string[]]@($core,$native))
-    Write-Output "Built $bin\ttb.exe browse (WebView2 SDK $([Reflection.AssemblyName]::GetAssemblyName($core).Version))"
+    if($Package){
+        $zip=Join-Path $target 'ttb-windows-x64.zip'
+        $files=@("$bin\ttb.exe", "$bin\ttb-webview2-host.exe", $core, "$native\WebView2Loader.dll",
+                 'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY.md') + $sdkNotices
+        Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+        Write-Output "Packaged $zip"
+    }else{
+        [IO.File]::WriteAllLines("$bin\ttb-webview2.paths",[string[]]@($core,$native))
+        Write-Output "Built $bin\ttb.exe browse (WebView2 SDK $([Reflection.AssemblyName]::GetAssemblyName($core).Version))"
+    }
 }finally{Pop-Location}

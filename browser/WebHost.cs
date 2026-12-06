@@ -21,12 +21,18 @@ internal static class WebHost {
     [STAThread] static int Main(string[] args) {
         try {
             if((args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage"))) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
-            string[] paths=File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"ttb-webview2.paths"));
-            if(paths.Length!=2 || !Path.IsPathRooted(paths[0]) || !Path.IsPathRooted(paths[1])) return 2;
-            Assembly core=Assembly.LoadFrom(paths[0]);
+            // Releases carry the SDK DLLs beside the host; source builds use an absolute-path file.
+            string native=AppDomain.CurrentDomain.BaseDirectory;
+            string corePath=Path.Combine(native,"Microsoft.Web.WebView2.Core.dll");
+            if(!File.Exists(corePath) || !File.Exists(Path.Combine(native,"WebView2Loader.dll"))){
+                string[] paths=File.ReadAllLines(Path.Combine(native,"ttb-webview2.paths"));
+                if(paths.Length!=2 || !Path.IsPathRooted(paths[0]) || !Path.IsPathRooted(paths[1])) return 2;
+                corePath=paths[0];native=paths[1];
+            }
+            Assembly core=Assembly.LoadFrom(corePath);
             AppDomain.CurrentDomain.AssemblyResolve+=(s,e)=>e.Name==core.FullName?core:null;
             SetProcessDpiAwarenessContext(new IntPtr(-4));
-            return Start(args,paths[1]);
+            return Start(args,native);
         } catch(Exception e) {Console.Error.WriteLine("WebView2 startup: "+e.Message);return 1;}
     }
     [MethodImpl(MethodImplOptions.NoInlining)] static int Start(string[] args,string native) {

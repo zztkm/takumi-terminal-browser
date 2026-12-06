@@ -10,4 +10,4 @@
 
 通常の Rust ビルドに外部クレートはありません。開発時のみ [proptest](https://crates.io/crates/proptest)（プロパティテスト）と [base64](https://crates.io/crates/base64)（参照実装）、別マニフェストの Fuzz では [libfuzzer-sys](https://crates.io/crates/libfuzzer-sys) を使います。依存のバージョンは `Cargo.lock` と `fuzz/Cargo.lock` に記録しています。
 
-このリポジトリには SDK・Runtime・ターミナル本体のバイナリを同梱していません。ビルドスクリプトはローカルの SDK を参照し、DLL をコピーしません。外部バイナリを含む配布物を作る場合は、本体の MIT ライセンスとは別に、各配布元の再配布条件を確認してください。
+このリポジトリに SDK・Runtime・ターミナル本体のバイナリはコミットしていません。通常のソースビルドはローカルの SDK を参照します。GitHub Releases の配布 ZIP には、公式 NuGet パッケージの `Microsoft.Web.WebView2.Core.dll`（.NET Framework 用）と `WebView2Loader.dll`（x64）、同パッケージの `LICENSE.txt` と `NOTICE.txt` を収録します。Runtime とターミナル本体は収録しません。
