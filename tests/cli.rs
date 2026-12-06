@@ -35,6 +35,31 @@ fn help_uses_ttb_for_the_browser_and_probes() {
 }
 
 #[test]
+fn version_and_self_update_usage_do_not_need_a_terminal() {
+    let version = run(&["--version"]);
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim_end(),
+        concat!("ttb ", env!("CARGO_PKG_VERSION"))
+    );
+
+    let help = run(&["self", "update", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("ttb self update [--check]"));
+    for args in [
+        &["self"][..],
+        &["self", "other"],
+        &["self", "update", "--other"],
+        &["self", "update", "--check", "extra"],
+    ] {
+        let r = run(args);
+        assert_eq!(r.status.code(), Some(1));
+        assert!(r.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&r.stderr).contains("ttb self update [--check]"));
+    }
+}
+
+#[test]
 fn stdout_is_wire_only_even_under_trace() {
     let r = run(&["chunked", "--trace", "--cells", "14x3"]);
     assert!(r.status.success());

@@ -40,3 +40,9 @@ try {
 ```
 
 ZIP には CLI と WebView2 ホスト、実行時に必要な SDK の DLL、README とライセンス文書が入ります。ソースビルド用の絶対パス設定 `ttb-webview2.paths`、WebView2 Runtime、ターミナル本体は含まれません。
+
+`ttb self update` は GitHub Releases のアセットに付く SHA-256 ダイジェストと、ZIP 直下にある既定のファイル構成を検証します。ZIP の名前や構成を変更すると既存の更新コマンドで受け取れなくなるため、その場合は手動での更新手順も案内してください。CI と同じオフライン更新テストは、ZIP の作成後に以下で実行できます。
+
+```powershell
+powershell.exe -NoProfile -File .\tests\self-update.ps1 -Zip .\target\ttb-windows-x64.zip
+```

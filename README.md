@@ -21,6 +21,20 @@ TTB doesn't detect your terminal automatically. Append an HTTP or HTTPS URL to o
 
 TTB is not a general-purpose browser. It does not support IME input, authentication, or downloads, and it does not isolate network access.
 
+## Updating
+
+For an installation extracted from GitHub Releases, close any running TTB browser sessions and run these commands from the extracted folder:
+
+```powershell
+.\ttb.exe self update --check
+.\ttb.exe self update
+.\ttb.exe --version
+```
+
+`--check` reports available updates without downloading the ZIP or changing files. Stable builds only consider stable releases; development builds also consider prereleases. TTB does not check for updates during normal startup.
+
+Updating requires internet access and write permission in the installation folder. TTB verifies the ZIP's SHA-256 digest from GitHub and the version of the new executable before replacing the CLI, WebView2 host, SDK DLLs, and bundled documentation. To roll back, close TTB and restore the files together from the backup folder printed by the updater.
+
 ## More information
 
 - [Controls and terminal compatibility (Japanese)](docs/browser.md)

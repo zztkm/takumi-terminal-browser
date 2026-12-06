@@ -70,6 +70,7 @@ const _: () = {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     pub fn WaitForSingleObject(h: Handle, millis: u32) -> u32;
     pub fn GetStdHandle(which: u32) -> Handle;

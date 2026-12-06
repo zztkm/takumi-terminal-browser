@@ -9,6 +9,7 @@ mod ffi;
 mod input;
 mod pattern;
 mod size;
+mod update;
 
 use console::Port;
 use diagnostics::Wire;
@@ -25,6 +26,8 @@ use takumi_terminal_browser::{graphics, response::Reply};
 
 const HELP: &str = "Takumi Terminal Browser (TTB)
 
+ttb --version
+ttb self update [--check] (GitHub Releases)
 ttb browse [--graphics kitty|sixel] [--vim] [https://URL] (interactive WebView2 prototype; see browse --help)
 ttb scroll cached|refill|ring (30 Hz visual experiment; see scroll --help)
 ttb compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed (see compare --help)
@@ -209,6 +212,14 @@ fn run() -> io::Result<u8> {
             println!("{HELP}");
             return Ok(0);
         }
+        "--version" => {
+            if args.next().is_some() {
+                return Err(invalid("usage: ttb --version"));
+            }
+            println!("ttb {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
+        }
+        "self" => return update::cli(args),
         "compare" => return bench::compare::cli(args),
         "browse" => return browser::cli(args),
         "scroll" => return bench::scroll::cli(args),

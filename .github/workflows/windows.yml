@@ -61,6 +61,9 @@ jobs:
           $actual = (Get-ChildItem -LiteralPath $unpacked -Force).Name
           if (Compare-Object $expected $actual -CaseSensitive) { throw 'Unexpected file layout in the portable ZIP' }
           & (Join-Path $unpacked 'ttb.exe') browse --help
+      - name: Test self update with the release ZIP (offline)
+        shell: powershell
+        run: ./tests/self-update.ps1 -Zip ./target/ttb-windows-x64.zip
       - name: Stage release asset
         if: steps.release-tag.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

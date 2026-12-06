@@ -161,6 +161,7 @@ pub(super) struct Engine {
     child: Child,
     rx: Receiver<io::Result<Frame>>,
     _dir: Workspace,
+    _host_guard: fs::File,
 }
 impl Engine {
     pub fn start(size: (u32, u32), capture: Capture) -> io::Result<Self> {
@@ -174,6 +175,7 @@ impl Engine {
                 "Browser host or SDK DLLs missing. Extract the full release ZIP or run scripts/Build-Browser.ps1.",
             ));
         }
+        let host_guard = crate::update::open_browser_host(exe)?;
         let dir = Workspace::new()?;
         let mut cmd = Command::new(exe);
         // The browser must not use a developer's debugging port or normal profile.
@@ -206,6 +208,7 @@ impl Engine {
             child,
             rx,
             _dir: dir,
+            _host_guard: host_guard,
         };
         thread::Builder::new()
             .name("WebView2 frame pipe".into())
@@ -640,6 +643,28 @@ mod tests {
             fs::remove_dir_all(path)?; // Clean up even when testing a no-op Drop.
             panic!("temporary profile was not removed");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_waits_for_installation_update() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let dir = Workspace::new()?;
+        let exe = dir.0.join(HOST_EXE);
+        fs::write(&exe, b"test placeholder")?;
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(dir.0.join(crate::update::LOCK_FILE))?;
+        match crate::update::open_browser_host(&exe) {
+            Err(e) => assert!(e.to_string().contains("TTB is updating")),
+            Ok(_) => panic!("opened the host during an update"),
+        }
+        drop(lock);
+        crate::update::open_browser_host(&exe)?;
         Ok(())
     }
 
