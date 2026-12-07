@@ -13,7 +13,7 @@
 .\target\release\ttb.exe browse --graphics sixel # Windows Terminal
 ```
 
-URL 省略時はネット接続不要の同梱ホームが開きます。外部ページは末尾に `https://example.org/` のような URL を指定します。入力なしの更新を確認するには、同梱の `https://rex-browser.invalid/live.html` を指定してください。背景とカウンターが 2 秒ごとに変わります。Kitty の全 PNG 自動更新は既定で画像の取得中も入力を受け付けます。従来方式に戻すには `--kitty-sync-refresh` を指定します。オプション一覧は `ttb browse --help` で確認できます。
+URL 省略時はネット接続不要の同梱ホームが開きます。外部ページは末尾に `https://example.org/` のような URL を指定します。入力なしの更新を確認するには、同梱の `https://rex-browser.invalid/live.html` を指定してください。背景とカウンターが 2 秒ごとに変わります。Kitty の全 PNG 自動更新は画像の取得中も入力を受け付けます。オプション一覧は `ttb browse --help` で確認できます。
 
 診断だけ保存するには **cmd.exe** で `target\release\ttb.exe browse 2>target\browser-form.log`。このログは画面録画でも操作履歴でもなく、正常時は空で構いません。
 
@@ -136,10 +136,10 @@ Rex に描かれた実画素を確かめる場合だけ、既に開いている�
 
 ### 追試
 
-専用の Rex ウィンドウを用意し、次を `cmd.exe` で別々に実行します。
+専用の Rex ウィンドウを用意し、次を `cmd.exe` で別々に実行します。現在の全 PNG 経路は非同期のため、同期版で取得した上の測定値とは条件が異なります。
 
 ```bat
-target\release\ttb.exe browse --trace-frames --kitty-sync-refresh 2>target\browser-full.log
+target\release\ttb.exe browse --trace-frames 2>target\browser-full.log
 target\release\ttb.exe browse --trace-frames --kitty-damage 2>target\browser-damage.log
 ```
 
@@ -173,7 +173,7 @@ FPS は、端末へ送った回数ではなく、表示されている Rex ウ�
 
 キャプチャ方式だけを比較した試験では、1441×1342 px の部分更新を専用パイプから 24 回ずつ要求し、ホスト応答 p50 が `CapturePreviewAsync` の **52.9 ms** から高速 PNG の **47.7 ms** になりました（PNG 処理・差分検出・パイプを含む）。別の試験で、フォームのキー注入 → 実画面反映（各 20 入力、部分更新）は p50 **139.9 → 103.4 ms**、p95 **172.7 → 137.3 ms**。新版でも Backspace で編集した文字列を `Enter` で送信できることを実画面で確認しました。
 
-追試では専用の Rex で `browse --trace-frames <URL>` を起動し、URL に `https://rex-browser.invalid/fps.html` を指定します。上の試験と同じ同期経路で比べるには、全転送の回は `--kitty-sync-refresh`、部分更新の回は `--kitty-damage` を加えます。専用 Rex ウィンドウが画面上で隠れないようにしたまま、別のシェルから次を実行します。フォーム側は事前に `Tab` でフォーカスし、`-ExpectedFocus editing` に変えます。必要なら `-NewSamplesCsv <新規パス>` で観測列を保存できます。
+追試では専用の Rex で `browse --trace-frames <URL>` を起動し、URL に `https://rex-browser.invalid/fps.html` を指定します。部分更新の回だけ `--kitty-damage` を加えます。現在の全転送は非同期のため、同期版で取得した上の測定値とは条件が異なります。専用 Rex ウィンドウが画面上で隠れないようにしたまま、別のシェルから次を実行します。フォーム側は事前に `Tab` でフォーカスし、`-ExpectedFocus editing` に変えます。必要なら `-NewSamplesCsv <新規パス>` で観測列を保存できます。
 
 ```powershell
 .\scripts\Measure-RexBrowserFps.ps1 -RexPid <専用GUIのPID> -ExpectedFocus idle -Seconds 10
@@ -185,11 +185,11 @@ Kitty の `--kitty-fast-capture` は、自動更新・スクロール中の撮�
 
 PNG は可逆ですが、圧縮率が下がると端末へ送るデータは増えます。CDP が利用できない、寸法が一致しない、または 750 ms 以内に返らない場合は、そのセッションの残りを従来方式に戻します。エンコーダ切替直後は、画素が同じでも PNG のバイト列が違うため 1 枚再送することがあります。
 
-**A/B 準備: 2026-12-07 20:44 JST。** `f3d09f0` に高速キャプチャと手動試験ページの未コミット変更を加えた同じビルドで、Rex の「TTB PNG A・通常撮影」（20:44:09）と「TTB PNG B・高速撮影」（20:44:11）を起動しました。時刻はトレースの作成時刻で、操作時刻ではありません。違いは B の `--kitty-fast-capture` だけです。現在のビルドで追試する場合は、両方に `--kitty-sync-refresh` を足すと当時と同じ自動更新方式になります。
+**A/B 準備: 2026-12-07 20:44 JST。** `f3d09f0` に高速キャプチャと手動試験ページの未コミット変更を加えた同じビルドで、Rex の「TTB PNG A・通常撮影」（20:44:09）と「TTB PNG B・高速撮影」（20:44:11）を起動しました。時刻はトレースの作成時刻で、操作時刻ではありません。違いは B の `--kitty-fast-capture` だけです。現在のビルドでは、両方とも非同期自動更新での比較になります。
 
 ```bat
-target\release\ttb.exe browse --trace-frames --kitty-sync-refresh "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-a.log
-target\release\ttb.exe browse --trace-frames --kitty-sync-refresh --kitty-fast-capture "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-b.log
+target\release\ttb.exe browse --trace-frames "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-a.log
+target\release\ttb.exe browse --trace-frames --kitty-fast-capture "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-b.log
 ```
 
 片方ずつ「10 秒間動かす」を押して、バーの追従を比較しました。ユーザーの所感は「あんまり大きくは変わらないかも？」でした。表示 FPS や入力から表示までの遅延は測っていません。
@@ -200,7 +200,7 @@ target\release\ttb.exe browse --trace-frames --kitty-sync-refresh --kitty-fast-c
 
 Kitty の全 PNG 自動更新では、撮影を開始したホストが画像を待たずに制御を返すので、TTB はその間にキーやホイールを順に渡せます。保持する自動取得タスクは 1 件だけで、端末側に入力が溜まっていれば画像を取りに行く前に優先します（表示が止まらないよう、連続 8 回で更新にも順番を譲ります）。遷移やリサイズをまたいだ古い画像は送りません。
 
-A/B 試験時は `--kitty-async-refresh` で有効にしていましたが、試験後に Kitty の全 PNG だけで既定にしました。`--kitty-sync-refresh` で以前の処理に戻せます。高速 PNG は引き続き `--kitty-fast-capture` を選んだ場合だけ使います。差分更新と Sixel の動作は変更していません。**PNG をパイプから受け取る処理と Rex への書き出し、ページ遷移・リサイズなどの明示的な再描画はまだ同期**です。WebView2 が撮影と入力を同時に受けても、入力 API の応答まで撮影の影響を受けることがあります。
+A/B 試験時は切り替え式でしたが、現在の Kitty 全 PNG 自動更新は非同期のみです。高速 PNG は引き続き `--kitty-fast-capture` を選んだ場合だけ使います。差分更新と Sixel の動作は変更していません。**PNG をパイプから受け取る処理と Rex への書き出し、ページ遷移・リサイズなどの明示的な再描画はまだ同期**です。WebView2 が撮影と入力を同時に受けても、入力 API の応答まで撮影の影響を受けることがあります。
 
 **初回の Rex 比較: 2026-12-07 JST。** `762989c` に試作の未コミット変更を加えた同じビルドで、「TTB 入力 A・同期更新」（21:34:57）と「TTB 入力 B・非同期更新」（21:34:59）を起動しました。時刻はトレースの作成時刻です。ユーザーからは「A / B 両方でテキストボックスに入力できなかった」「どっちもスクロールが重かった」との報告がありました。両タブを誤って `--vim` 付きで起動したため、Vim のノーマルモードでは欄をクリックしても入力モードに切り替わりません。この試行から文字入力の体感差は評価できません。
 
@@ -208,14 +208,13 @@ A/B 試験時は `--kitty-async-refresh` で有効にしていましたが、試
 
 **やり直し: 2026-12-07 JST。** 同じ `762989c` をベースにした未コミット版で、通常のクリック入力が使えるよう `--vim` を外し、比較ページの既定を単色カードにしました。「TTB 入力 A2・同期（Vimなし）」を 21:43:09、「TTB 入力 B2・非同期（Vimなし）」を 21:43:12 に起動しました。両方で初回画像とフォーム入力の応答をログで確認しました。やり直し後のユーザーの所感は「たしかに非同期になりました。B の方が良さそうですね」でした。これは軽い比較ページでの体感であり、入力から表示までの遅延は測っていません。重いページでのスクロールが改善したという結果でもありません。トレースは `target/ttb-async-refresh-retest.d5OECy/` にあります。
 
-現在のビルドで追試する場合は、A を `--kitty-sync-refresh`、B を既定で起動します。
+現在のビルドでも以下のページで操作感を確認できます。同期版との A/B 比較には、当時のように同期経路を含むビルドを別途用意してください。
 
 ```bat
-target\release\ttb.exe browse --trace-frames --kitty-sync-refresh "https://rex-browser.invalid/input-latency.html" 2>target\input-a.log
-target\release\ttb.exe browse --trace-frames "https://rex-browser.invalid/input-latency.html" 2>target\input-b.log
+target\release\ttb.exe browse --trace-frames "https://rex-browser.invalid/input-latency.html" 2>target\input.log
 ```
 
-片方ずつ「10 秒間動かす」を押し、バーが動いている間に「試し書き」へ続けて打つか、カードの上でホイールを回します。見るのはバーの滑らかさだけではなく、**打ち始めやスクロール開始に引っ掛かりがあるか**です。`browser-input host_ms` は要求送信からホスト応答まで（要求前の待ちと画面反映を含まない）、非同期時の `browser-frame host_ms` は撮影開始要求から画像受領まで（ポーリングと先行入力の時間を含む）です。
+「10 秒間動かす」を押し、バーが動いている間に「試し書き」へ続けて打つか、カードの上でホイールを回します。見るのはバーの滑らかさだけではなく、**打ち始めやスクロール開始に引っ掛かりがあるか**です。`browser-input host_ms` は要求送信からホスト応答まで（要求前の待ちと画面反映を含まない）、非同期時の `browser-frame host_ms` は撮影開始要求から画像受領まで（ポーリングと先行入力の時間を含む）です。
 
 **ホスト単体計測。** 同じビルド・柄付きカードの比較用ページ・1440×1000・通常 PNG で、撮影要求を送った後に文字またはホイールの到着を模擬しました。直列側だけ画像応答を読んでから入力を送信し、非同期側は画像を取りに行く前に入力を送信しました。32 件ずつ、模擬到着から入力応答を読むまでの p50 / p95（ms）です。実際のコンソール入力・Rex への転送と表示は含みません。
 

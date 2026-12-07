@@ -20,7 +20,7 @@ internal static class WebHost {
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [STAThread] static int Main(string[] args) {
         try {
-            if(args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage" || args[3]=="fast-png" || args[3]=="async-png" || args[3]=="async-fast-png")))return 2;
+            if(!(args.Length==4 && (args[3]=="rgb" || args[3]=="damage" || args[3]=="async-png" || args[3]=="async-fast-png")))return 2;
             if(!Console.IsInputRedirected || !Console.IsOutputRedirected)return 2;
             // Releases carry the SDK DLLs beside the host; source builds use an absolute-path file.
             string native=AppDomain.CurrentDomain.BaseDirectory;
@@ -40,7 +40,7 @@ internal static class WebHost {
         CoreWebView2Environment.SetLoaderDllFolderPath(native);
         var size=new Size(int.Parse(args[1]),int.Parse(args[2]));
         if(size.Width<1||size.Height<1||size.Width>4096||size.Height>4096||(long)size.Width*size.Height>8294400)return 2;
-        using(var host=new PageHost(args[0],size,args.Length==4?args[3]:"png")){Application.Run(host);return host.Result;}
+        using(var host=new PageHost(args[0],size,args[3])){Application.Run(host);return host.Result;}
     }
 }
 
@@ -70,8 +70,8 @@ internal sealed class PageHost:Form {
     protected override bool ShowWithoutActivation {get{return true;}}
     public PageHost(string root,Size pixels,string format){
         this.root=root;this.pixels=pixels;rawRgb=format=="rgb";damage=format=="damage";
-        asyncPng=format=="async-png" || format=="async-fast-png";
-        fastPng=damage || format=="fast-png" || format=="async-fast-png";
+        asyncPng=!rawRgb && !damage;
+        fastPng=damage || format=="async-fast-png";
         FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
         AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
         Shown+=async delegate{await Loop();};
@@ -309,16 +309,16 @@ internal sealed class PageHost:Form {
         }
         return rgba;
     }
-    // Header + UTF-8 status + PNG (RBW7), size and RGB (RBW8), or PNG/RGBA
-    // patch (RBW9). Patch metadata is canvas size followed by x,y,w,h.
-    // RBA1 is full PNG with an additional empty, capture-pending reply.
+    // Header + UTF-8 status + full PNG or capture-pending (RBA1), size and
+    // RGB (RBW8), or PNG/RGBA patch (RBW9). Patch metadata is canvas size
+    // followed by x,y,w,h.
     void Send(string status,byte[] image,bool editable,bool notice,Size size=default(Size),Rectangle patch=default(Rectangle),bool pending=false){
         status=status??"";if(status.Length>1024)status=status.Substring(0,1024);
         byte[] text=Encoding.UTF8.GetBytes(status);
         bool delta=!patch.IsEmpty;
         int metadata=delta?24:rawRgb && image.Length!=0?8:0;
         using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){
-            w.Write(asyncPng?0x31414252u:damage?0x39574252u:rawRgb?0x38574252u:0x37574252u);w.Write(text.Length);w.Write(image.Length+metadata);
+            w.Write(damage?0x39574252u:rawRgb?0x38574252u:0x31414252u);w.Write(text.Length);w.Write(image.Length+metadata);
             w.Write((editable?1u:0u)|(notice?2u:0u)|(delta?4u:0u)|(pending?8u:0u));w.Write(text);
             if(metadata!=0){w.Write(size.Width);w.Write(size.Height);}
             if(delta){w.Write(patch.X);w.Write(patch.Y);w.Write(patch.Width);w.Write(patch.Height);}

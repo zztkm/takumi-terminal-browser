@@ -19,8 +19,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Capture {
-    Png,
-    FastPng,
     AsyncPng { fast: bool },
     Rgb,
     Damage,
@@ -46,7 +44,6 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let n = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
     let magic = match capture {
-        Capture::Png | Capture::FastPng => b"RBW7",
         Capture::AsyncPng { .. } => b"RBA1",
         Capture::Rgb => b"RBW8",
         Capture::Damage => b"RBW9",
@@ -208,10 +205,6 @@ impl Engine {
             .arg(w.to_string())
             .arg(h.to_string());
         match capture {
-            Capture::Png => (),
-            Capture::FastPng => {
-                cmd.arg("fast-png");
-            }
             Capture::AsyncPng { fast } => {
                 cmd.arg(if fast { "async-fast-png" } else { "async-png" });
             }
@@ -285,6 +278,8 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PNG: Capture = Capture::AsyncPng { fast: false };
+
     fn host_exe() -> PathBuf {
         env::var_os("REX_BROWSER_TEST_HOST")
             .map(PathBuf::from)
@@ -297,36 +292,32 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_idle_canvas_refresh() -> io::Result<()> {
-        canvas_refresh(Capture::Png)
+        canvas_refresh(false)
     }
 
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_fast_png_refresh() -> io::Result<()> {
-        canvas_refresh(Capture::FastPng)
-    }
-
-    #[test]
-    #[ignore = "requires built WebView2 host + desktop runtime"]
-    fn webview2_async_png_canvas_idle() -> io::Result<()> {
-        canvas_refresh(Capture::AsyncPng { fast: false })
+        canvas_refresh(true)
     }
 
     #[test]
     fn async_refresh_header_has_a_distinct_empty_pending_reply() {
-        let capture = Capture::AsyncPng { fast: false };
         let mut header = *b"RBA1\0\0\0\0\0\0\0\0\x09\0\0\0";
-        let pending = read_frame(&mut header.as_slice(), capture).unwrap();
+        let pending = read_frame(&mut header.as_slice(), PNG).unwrap();
         assert!(pending.capture_pending && pending.edit_ready);
-        assert!(read_frame(&mut header.as_slice(), Capture::Png).is_err());
+        let mut legacy = header;
+        legacy[..4].copy_from_slice(b"RBW7");
+        legacy[12] = 0;
+        assert!(read_frame(&mut legacy.as_slice(), PNG).is_err());
         for (index, value) in [(4, 1), (8, 1), (12, 10), (12, 12), (12, 16)] {
             let mut invalid = header;
             invalid[index] = value;
-            assert!(read_frame(&mut invalid.as_slice(), capture).is_err());
+            assert!(read_frame(&mut invalid.as_slice(), PNG).is_err());
         }
         header[12] = 0;
         assert!(
-            !read_frame(&mut header.as_slice(), capture)
+            !read_frame(&mut header.as_slice(), PNG)
                 .unwrap()
                 .capture_pending
         );
@@ -341,6 +332,15 @@ mod tests {
             }
             assert!(Instant::now() < end, "asynchronous refresh did not finish");
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn refresh_frame(e: &mut Engine, cmd: &str) -> io::Result<Frame> {
+        let reply = e.request(cmd)?;
+        if reply.capture_pending {
+            poll_until_ready(e)
+        } else {
+            Ok(reply)
         }
     }
 
@@ -410,8 +410,8 @@ mod tests {
         Ok(())
     }
 
-    fn canvas_refresh(capture: Capture) -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (320, 200), capture)?;
+    fn canvas_refresh(fast: bool) -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (320, 200), Capture::AsyncPng { fast })?;
         let home = e._dir.0.join("home");
         // Gate the one canvas paint until *after* we have the first PNG. No DOM
         // mutation, navigation, input command or manual "paint" makes it visible.
@@ -428,21 +428,13 @@ mod tests {
         )?;
         let initial = e.request("open https://rex-browser.invalid/canvas.html")?;
         assert_eq!(initial.size, Some((320, 200)));
-        let refresh = |e: &mut Engine| {
-            let reply = e.request("refresh")?;
-            if reply.capture_pending {
-                poll_until_ready(e)
-            } else {
-                Ok(reply)
-            }
-        };
-        let base = if capture == Capture::FastPng {
+        let base = if fast {
             // An explicit redraw and a fast refresh can encode the same pixels
             // to different PNG bytes. Establish the auto-refresh baseline
             // before releasing the canvas so a codec switch can't pass this test.
-            let f = e.request(super::super::REFRESH_SCROLL)?;
+            let f = refresh_frame(&mut e, super::super::REFRESH_SCROLL)?;
             assert!(!f.notice && f.patch.is_none());
-            let idle = e.request(super::super::REFRESH_SCROLL)?;
+            let idle = refresh_frame(&mut e, super::super::REFRESH_SCROLL)?;
             assert!(!idle.notice && idle.image.is_empty());
             if f.image.is_empty() {
                 initial.image
@@ -451,7 +443,7 @@ mod tests {
                 f.image
             }
         } else {
-            let idle = refresh(&mut e)?;
+            let idle = refresh_frame(&mut e, "refresh")?;
             assert!(!idle.notice && idle.image.is_empty());
             initial.image
         };
@@ -459,7 +451,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(8);
         loop {
             thread::sleep(Duration::from_millis(200));
-            let f = refresh(&mut e)?;
+            let f = refresh_frame(&mut e, "refresh")?;
             assert!(!f.notice, "{}", f.status);
             if !f.image.is_empty() {
                 assert_eq!(f.size, Some((320, 200)));
@@ -471,14 +463,14 @@ mod tests {
         }
         // Once the change was sent, subsequent checks don't retransmit the page.
         thread::sleep(Duration::from_millis(300));
-        let settled = refresh(&mut e)?;
+        let settled = refresh_frame(&mut e, "refresh")?;
         assert!(!settled.notice && settled.image.is_empty());
         Ok(())
     }
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_click_hit_test() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
         let url = "https://rex-browser.invalid/click.html";
         fs::write(
             e._dir.0.join("home/click.html"),
@@ -499,7 +491,7 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_click_edit() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
         fs::write(
             e._dir.0.join("home/click-edit.html"),
             r#"<!doctype html>
@@ -547,7 +539,7 @@ mod tests {
             assert!(f.edit_ready && !f.notice, "{cmd}");
             assert!(f.image.is_empty(), "edits don't capture on every key");
         }
-        let updated = e.request("refresh")?;
+        let updated = refresh_frame(&mut e, "refresh")?;
         assert!(updated.edit_ready && !updated.notice);
         assert_eq!(updated.size, Some((800, 500)));
         assert_ne!(updated.image, initial.image);
@@ -591,7 +583,7 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_deferred_focus_expires_on_late_navigation() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
         let home = e._dir.0.join("home");
         let signal = home.join("focus-signal.txt");
         fs::write(&signal, "wait")?;
@@ -614,7 +606,7 @@ mod tests {
         assert!(f.edit_ready && !f.notice && f.image.is_empty());
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
-            let snapshot = e.request("refresh")?;
+            let snapshot = refresh_frame(&mut e, "refresh")?;
             assert!(snapshot.edit_ready && !snapshot.notice);
             if !snapshot.image.is_empty() && snapshot.image != initial.image {
                 assert_eq!(snapshot.size, Some((800, 500)));
@@ -628,7 +620,7 @@ mod tests {
         fs::write(signal, "go")?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let f = e.request("refresh")?;
+            let f = refresh_frame(&mut e, "refresh")?;
             assert!(!f.notice, "{}", f.status);
             if f.status == "https://rex-browser.invalid/focus-next.html" && !f.image.is_empty() {
                 assert!(
@@ -654,7 +646,7 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_wheel_hit_test() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
         fs::write(
             e._dir.0.join("home/wheel.html"),
             r#"<!doctype html>
@@ -684,7 +676,7 @@ mod tests {
                     let moved = expected != "inner=0&outer=0";
                     let deadline = Instant::now() + Duration::from_secs(3);
                     loop {
-                        let f = e.request(super::super::REFRESH_SCROLL)?;
+                        let f = refresh_frame(&mut e, super::super::REFRESH_SCROLL)?;
                         assert!(!f.notice, "{}", f.status);
                         if !moved {
                             break; // The page may already have returned to its initial pixels.
@@ -713,7 +705,7 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_navigation() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
         let path = e._dir.0.clone();
         let home = e.request(&format!("open {}", super::super::HOME))?;
         assert_eq!(home.size, Some((800, 500)));
@@ -845,7 +837,7 @@ mod tests {
             })
         );
         assert_eq!(f.image, payload);
-        assert!(read_frame(&mut packet.as_slice(), Capture::Png).is_err());
+        assert!(read_frame(&mut packet.as_slice(), PNG).is_err());
         let mut all_flags = packet;
         all_flags[12] = 7;
         let f = read_frame(&mut all_flags.as_slice(), Capture::Damage).unwrap();
@@ -905,7 +897,7 @@ mod tests {
             for file in files {
                 fs::write(dir.0.join(file), b"test placeholder")?;
             }
-            match Engine::start_at(&exe, (1, 1), Capture::Png) {
+            match Engine::start_at(&exe, (1, 1), PNG) {
                 Err(e) => assert!(e.to_string().contains("Browser host or SDK DLLs missing")),
                 Ok(_) => panic!("accepted an incomplete host installation: {files:?}"),
             }
@@ -964,12 +956,12 @@ mod tests {
 
         // Read the status before any allocation for the body. A header at
         // the exact limit is legal, but this packet ends before its status.
-        let mut header = b"RBW7".to_vec();
+        let mut header = b"RBA1".to_vec();
         for word in [4096u32, 41_943_040, 3] {
             header.extend(word.to_le_bytes());
         }
         assert_eq!(
-            read_frame(&mut header.as_slice(), Capture::Png)
+            read_frame(&mut header.as_slice(), PNG)
                 .err()
                 .unwrap()
                 .kind(),
@@ -1052,15 +1044,15 @@ mod tests {
 
     #[test]
     fn bounded_frames() {
-        let mut b = b"RBW7\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
-        let f = read_frame(&mut b, Capture::Png).unwrap();
+        let mut b = b"RBA1\x03\0\0\0\x02\0\0\0\0\0\0\0urlxy".as_slice();
+        let f = read_frame(&mut b, PNG).unwrap();
         assert_eq!(f.status, "url");
         assert_eq!(f.image, b"xy");
         for b in [
-            b"RBW7\0\0\0\0\xff\xff\xff\xff\0\0\0\0",
+            b"RBA1\0\0\0\0\xff\xff\xff\xff\0\0\0\0",
             b"RBW5\0\0\0\0\0\0\0\0\0\0\0\0",
         ] {
-            assert!(read_frame(&mut b.as_slice(), Capture::Png).is_err());
+            assert!(read_frame(&mut b.as_slice(), PNG).is_err());
         }
         let rgb = b"RBW8\0\0\0\0\x0b\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x12\x34\x56";
         let f = read_frame(&mut rgb.as_slice(), Capture::Rgb).unwrap();
@@ -1069,7 +1061,7 @@ mod tests {
         let mut corrupt = *rgb;
         corrupt[16] = 2; // byte count doesn't match dimensions
         assert!(read_frame(&mut corrupt.as_slice(), Capture::Rgb).is_err());
-        assert!(read_frame(&mut rgb.as_slice(), Capture::Png).is_err());
+        assert!(read_frame(&mut rgb.as_slice(), PNG).is_err());
         assert_eq!(
             png_size(include_bytes!("../../fixtures/tiles.png")),
             Some((8, 8))

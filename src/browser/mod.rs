@@ -24,14 +24,13 @@ use takumi_terminal_browser::{
     sixel,
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--kitty-sync-refresh] [--trace-frames] [--vim] [http(s)://URL]
+const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--trace-frames] [--vim] [http(s)://URL]
 Requires WebView2 Evergreen Runtime. Extract the full release ZIP or build with scripts/Build-Browser.ps1.
 Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 --kitty-damage enables experimental partial redraws on Rex.
 --kitty-fast-capture tries faster lossless PNG capture for Kitty auto-updates (still full PNG transfers).
 Kitty full-PNG auto-capture runs alongside input by default.
---kitty-sync-refresh waits for capture before processing more input (full PNG only, no damage).
 --trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
 Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
@@ -594,7 +593,7 @@ struct BrowseOptions {
 impl BrowseOptions {
     fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
         let (mut vim, mut url, mut graphics) = (false, None, None);
-        let (mut kitty_capture, mut trace_frames, mut sync_refresh) = (None, false, false);
+        let (mut kitty_capture, mut trace_frames) = (None, false);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
@@ -606,10 +605,9 @@ impl BrowseOptions {
                     kitty_capture = Some(if arg == "--kitty-damage" {
                         Capture::Damage
                     } else {
-                        Capture::FastPng
+                        Capture::AsyncPng { fast: true }
                     });
                 }
-                "--kitty-sync-refresh" if !sync_refresh => sync_refresh = true,
                 "--trace-frames" if !trace_frames => trace_frames = true,
                 "--graphics" if graphics.is_none() => {
                     graphics = Some(match args.next().as_deref() {
@@ -623,19 +621,10 @@ impl BrowseOptions {
             }
         }
         let graphics = graphics.unwrap_or_default();
-        let capture = match (graphics, kitty_capture, sync_refresh) {
-            (Graphics::Kitty, Some(Capture::Damage), false) => Capture::Damage,
-            (Graphics::Kitty, Some(Capture::Damage), true) => {
-                return Err(bad("--kitty-sync-refresh requires full PNG transfers"));
-            }
-            (Graphics::Kitty, capture, true) => capture.unwrap_or(Capture::Png),
-            (Graphics::Kitty, capture, false) => Capture::AsyncPng {
-                fast: capture == Some(Capture::FastPng),
-            },
-            (Graphics::Sixel, None, false) => Capture::Rgb,
-            (Graphics::Sixel, _, _) => {
-                return Err(bad("Kitty capture options require Kitty graphics"));
-            }
+        let capture = match graphics {
+            Graphics::Kitty => kitty_capture.unwrap_or(Capture::AsyncPng { fast: false }),
+            Graphics::Sixel if kitty_capture.is_none() => Capture::Rgb,
+            Graphics::Sixel => return Err(bad("Kitty capture options require Kitty graphics")),
         };
         Ok(Some(Self {
             url: url.unwrap_or_else(|| HOME.into()),
@@ -932,12 +921,6 @@ mod tests {
                 Graphics::Kitty,
                 Capture::AsyncPng { fast: true },
             ),
-            (&["--kitty-sync-refresh"], Graphics::Kitty, Capture::Png),
-            (
-                &["--kitty-fast-capture", "--kitty-sync-refresh"],
-                Graphics::Kitty,
-                Capture::FastPng,
-            ),
         ] {
             let options = parse(args).unwrap().unwrap();
             assert_eq!(options.graphics, graphics);
@@ -954,9 +937,7 @@ mod tests {
             &["--kitty-fast-capture", "--graphics", "sixel"],
             &["--kitty-fast-capture", "--kitty-damage"],
             &["--kitty-fast-capture", "--kitty-fast-capture"],
-            &["--kitty-sync-refresh", "--kitty-sync-refresh"],
-            &["--kitty-sync-refresh", "--kitty-damage"],
-            &["--kitty-sync-refresh", "--graphics", "sixel"],
+            &["--kitty-sync-refresh"],
         ] {
             assert!(parse(args).is_err());
         }
