@@ -7,7 +7,7 @@ $root = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('ttb-test-' + [guid]::NewG
 $dir = [IO.Path]::Combine($root, 'TTB''s [copy] & test')
 $target = [IO.Path]::Combine($dir, 'ttb.exe')
 $unpacked = [IO.Path]::Combine($root, 'release')
-$old = '2000.1.0-dev'
+$old = '2000.1.0-dev.0'
 $assetName = 'ttb-windows-x64.zip'
 $script:downloads = 0
 
@@ -51,6 +51,13 @@ function Assert-UnchangedOnError($message, $current = $old) {
 
 $null = [IO.Directory]::CreateDirectory($dir)
 try {
+    $pageOne = @(
+        Release 'v2000.1.0-dev.0' $true
+        Release 'v2000.1.0-dev.01' $true
+        Release 'v2000.1.1-dev' $true
+    )
+    Assert-Check $old ('ttb ' + $old + ': already up to date.')
+
     $pageOne = @(Release 'v2001.1.0-dev.2' $true) * 100
     $pageTwo = @(
         Release 'v2000.12.0' $false
@@ -62,7 +69,7 @@ try {
     )
     Assert-Check $old ('ttb ' + $old + ' -> 2001.1.0-dev.10')
     Assert-Check '2000.12.0' 'ttb 2000.12.0: already up to date.'
-    Assert-Check '2002.1.0-dev' 'ttb 2002.1.0-dev: already up to date.'
+    Assert-Check '2002.1.0-dev.0' 'ttb 2002.1.0-dev.0: already up to date.'
     $pageTwo += Release 'v2001.1.0' $false
     Assert-Check '2001.1.0-dev.10' 'ttb 2001.1.0-dev.10 -> 2001.1.0'
     $pageOne = @()
@@ -119,13 +126,13 @@ class OldTtb {
     $downloadPath = $zipPath
     $asset.digest = $hash
 
-    $pageOne = @(Release 'v2099.1.0-dev' $true)
+    $pageOne = @(Release 'v2099.1.0-dev.0' $true)
     $pageOne[0].assets[0].digest = $hash
     $downloadTag = $pageOne[0].tag_name
-    Assert-UnchangedOnError 'Expected ttb 2099.1.0-dev'
+    Assert-UnchangedOnError 'Expected ttb 2099.1.0-dev.0'
     $pageOne = @($candidate)
     $downloadTag = $candidate.tag_name
-    Assert-UnchangedOnError 'Expected ttb 2000.1.1-dev' '2000.1.1-dev'
+    Assert-UnchangedOnError 'Expected ttb 2000.1.1-dev.0' '2000.1.1-dev.0'
 
     $paths = [IO.Path]::Combine($dir, 'ttb-webview2.paths')
     [IO.File]::WriteAllText($paths, 'source build marker')

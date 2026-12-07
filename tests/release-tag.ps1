@@ -1,6 +1,6 @@
 $classify = Join-Path $PSScriptRoot '../scripts/is-prerelease.ps1'
 
-foreach ($version in '2026.12.0-dev', '2026.12.0-dev.1', '2026.12.0-dev.10', '2026.12.1-dev') {
+foreach ($version in '2026.12.0-dev.0', '2026.12.0-dev.1', '2026.12.0-dev.10', '2026.12.1-dev.0') {
     if (-not (& $classify -Tag "v$version" -PackageVersion $version)) {
         throw "Expected a prerelease for $version"
     }
@@ -15,7 +15,8 @@ function Assert-Rejected($tag, $version) {
     throw "Expected rejection: tag '$tag', package '$version'"
 }
 
-foreach ($version in '2026.12.0-dev.0', '2026.12.0-dev.01', '2026.12.0-dev.x', '2026.12.0-DEV',
+foreach ($version in '2026.12.0-dev', '2026.12.0-dev.00', '2026.12.0-dev.01',
+                     '2026.12.0-dev.x', '2026.12.0-DEV.0',
                      '2026.12.0-rc.1', '2026.12.0+metadata', '2026.12.01', '2026.0.0', '2026.13.0',
                      '2027.01.0', '0.1.0') {
     Assert-Rejected "v$version" $version

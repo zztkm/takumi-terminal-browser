@@ -4,9 +4,9 @@
 
 winzsh と同じ [CalVer](https://calver.org/) の `YYYY.MM.MICRO` 形式を使います。`YYYY.MM` はリリース年月（UTC）で、月はゼロ埋めしません。`MICRO` はその月の正式版の番号で、`0` から始まります。
 
-同じ正式版に向けた開発版は `2026.12.0-dev` → `2026.12.0-dev.1` → `2026.12.0-dev.2` の順で採番し、`MICRO` は変えません。これらはすべて `2026.12.0` に向けた開発版です。同じ月に次の正式版の開発を始めるときは `2026.12.1-dev` から始めます。
+同じ正式版に向けた開発版は `2026.12.0-dev.0` → `2026.12.0-dev.1` → `2026.12.0-dev.2` の順で採番し、`MICRO` は変えません。これらはすべて `2026.12.0` に向けた開発版です。同じ月に次の正式版の開発を始めるときは `2026.12.1-dev.0` から始めます。
 
-タグは `v` に Cargo のパッケージバージョンを続けたものです。`-dev` と `-dev.N` はどちらも GitHub Releases で Pre-release として公開されます。
+タグは `v` に Cargo のパッケージバージョンを続けたものです。`-dev.N`（`N` はゼロ埋めしない 0 以上の整数）は GitHub Releases で Pre-release として公開します。番号なしの `-dev` は使いません。
 
 ## 公開手順
 
@@ -14,11 +14,11 @@ winzsh と同じ [CalVer](https://calver.org/) の `YYYY.MM.MICRO` 形式を使�
 
 1. [Cargo.toml](Cargo.toml)、[Cargo.lock](Cargo.lock)、[fuzz/Cargo.lock](fuzz/Cargo.lock) の TTB バージョンを揃える PR を `main` にマージします。
 2. `git fetch origin main` でマージ結果を取得し、`git show origin/main:Cargo.toml` でバージョンを確認します。
-3. リリース対象コミットに一致するタグを付け、そのタグだけを push します。たとえば `origin/main` の先端が `2026.12.0-dev` のリリース対象なら、以下のとおりです。
+3. リリース対象コミットに一致するタグを付け、そのタグだけを push します。たとえば `origin/main` の先端が `2026.12.0-dev.0` のリリース対象なら、以下のとおりです。
 
    ```powershell
-   git tag -a v2026.12.0-dev origin/main -m "TTB v2026.12.0-dev"
-   git push origin refs/tags/v2026.12.0-dev
+   git tag -a v2026.12.0-dev.0 origin/main -m "TTB v2026.12.0-dev.0"
+   git push origin refs/tags/v2026.12.0-dev.0
    ```
 
 4. [Windows CI](.github/workflows/windows.yml) が成功すると、[GitHub Releases](https://github.com/zztkm/takumi-terminal-browser/releases) に自動生成のリリースノートと `ttb-windows-x64.zip` が公開されます。PR やブランチの push では公開しません。タグとパッケージバージョンの不一致や、上記の規則外の `v*` タグは CI が拒否します。

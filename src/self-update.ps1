@@ -8,7 +8,7 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Get-Version([string] $Tag) {
-    if ($Tag -cnotmatch '\Av(?<year>[1-9][0-9]{3})\.(?<month>[1-9]|1[0-2])\.(?<micro>0|[1-9][0-9]{0,19})(?<dev>-dev(?:\.(?<n>[1-9][0-9]{0,19}))?)?\z') { return }
+    if ($Tag -cnotmatch '\Av(?<year>[1-9][0-9]{3})\.(?<month>[1-9]|1[0-2])\.(?<micro>0|[1-9][0-9]{0,19})(?<dev>-dev\.(?<n>0|[1-9][0-9]{0,19}))?\z') { return }
     [pscustomobject]@{
         Tag = $Tag; Year = [int]$Matches.year; Month = [int]$Matches.month
         Micro = [decimal]$Matches.micro; Stable = !$Matches.dev; Dev = [decimal]$Matches.n
