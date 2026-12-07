@@ -24,11 +24,13 @@ use takumi_terminal_browser::{
     sixel,
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage] [--trace-frames] [--vim] [http(s)://URL]
+const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--trace-frames] [--vim] [http(s)://URL]
 Requires WebView2 Evergreen Runtime. Extract the full release ZIP or build with scripts/Build-Browser.ps1.
 Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
---kitty-damage enables experimental partial redraws on Rex. --trace-frames reports timings and byte counts to stderr.
+--kitty-damage enables experimental partial redraws on Rex.
+--kitty-fast-capture tries faster lossless PNG capture for Kitty auto-updates (still full PNG transfers).
+--trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
 Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
 Esc leaves the field without undoing edits; Enter and Tab behave as form keys.
@@ -84,16 +86,6 @@ enum Graphics {
     Kitty,
     Sixel,
 }
-impl Graphics {
-    fn capture(self, kitty_damage: bool) -> Capture {
-        match self {
-            Self::Kitty if kitty_damage => Capture::Damage,
-            Self::Kitty => Capture::Png,
-            Self::Sixel => Capture::Rgb,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Geometry {
     grid: Pair,
@@ -565,19 +557,28 @@ struct BrowseOptions {
     url: String,
     vim: bool,
     graphics: Graphics,
-    kitty_damage: bool,
+    capture: Capture,
     trace_frames: bool,
 }
 
 impl BrowseOptions {
     fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
         let (mut vim, mut url, mut graphics) = (false, None, None);
-        let (mut kitty_damage, mut trace_frames) = (false, false);
+        let (mut kitty_capture, mut trace_frames) = (None, false);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--vim" if !vim => vim = true,
-                "--kitty-damage" if !kitty_damage => kitty_damage = true,
+                "--kitty-damage" | "--kitty-fast-capture" => {
+                    if kitty_capture.is_some() {
+                        return Err(bad("choose just one Kitty capture option"));
+                    }
+                    kitty_capture = Some(if arg == "--kitty-damage" {
+                        Capture::Damage
+                    } else {
+                        Capture::FastPng
+                    });
+                }
                 "--trace-frames" if !trace_frames => trace_frames = true,
                 "--graphics" if graphics.is_none() => {
                     graphics = Some(match args.next().as_deref() {
@@ -591,14 +592,16 @@ impl BrowseOptions {
             }
         }
         let graphics = graphics.unwrap_or_default();
-        if kitty_damage && graphics != Graphics::Kitty {
-            return Err(bad("--kitty-damage requires Kitty graphics"));
-        }
+        let capture = match graphics {
+            Graphics::Kitty => kitty_capture.unwrap_or(Capture::Png),
+            Graphics::Sixel if kitty_capture.is_none() => Capture::Rgb,
+            Graphics::Sixel => return Err(bad("Kitty capture options require Kitty graphics")),
+        };
         Ok(Some(Self {
             url: url.unwrap_or_else(|| HOME.into()),
             vim,
             graphics,
-            kitty_damage,
+            capture,
             trace_frames,
         }))
     }
@@ -616,10 +619,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     let _out = console::output_mode(out)?;
     let _in = console::browser_input_mode(inp)?;
     let mut g = Geometry::measure(inp, out, options.graphics)?;
-    let mut engine = Engine::start(
-        g.capture_size(options.graphics),
-        options.graphics.capture(options.kitty_damage),
-    )?;
+    let mut engine = Engine::start(g.capture_size(options.graphics), options.capture)?;
     let mut screen = Screen {
         out,
         graphics: options.graphics,
@@ -820,26 +820,32 @@ mod tests {
     #[test]
     fn graphics_backend_is_explicit() {
         let parse = |args: &[&str]| BrowseOptions::parse(args.iter().map(|s| s.to_string()));
-        for (args, want) in [
-            (&[][..], Graphics::Kitty),
-            (&["--graphics", "kitty"], Graphics::Kitty),
-            (&["--graphics", "sixel", "--vim", HOME], Graphics::Sixel),
+        for (args, graphics, capture) in [
+            (&[][..], Graphics::Kitty, Capture::Png),
+            (&["--graphics", "kitty"], Graphics::Kitty, Capture::Png),
+            (
+                &["--graphics", "sixel", "--vim", HOME],
+                Graphics::Sixel,
+                Capture::Rgb,
+            ),
+            (&["--kitty-damage"], Graphics::Kitty, Capture::Damage),
+            (&["--kitty-fast-capture"], Graphics::Kitty, Capture::FastPng),
         ] {
             let options = parse(args).unwrap().unwrap();
-            assert_eq!(options.graphics, want);
-            assert!(!options.kitty_damage && !options.trace_frames);
+            assert_eq!(options.graphics, graphics);
+            assert_eq!(options.capture, capture);
+            assert!(!options.trace_frames);
         }
-        let options = parse(&["--kitty-damage", "--trace-frames"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(options.graphics, Graphics::Kitty);
-        assert!(options.kitty_damage && options.trace_frames);
+        assert!(parse(&["--trace-frames"]).unwrap().unwrap().trace_frames);
         for args in [
             &["--graphics"][..],
             &["--graphics", "auto"],
             &["--graphics", "sixel", "--graphics", "kitty"],
             &["--kitty-damage", "--graphics", "sixel"],
             &["--kitty-damage", "--kitty-damage"],
+            &["--kitty-fast-capture", "--graphics", "sixel"],
+            &["--kitty-fast-capture", "--kitty-damage"],
+            &["--kitty-fast-capture", "--kitty-fast-capture"],
         ] {
             assert!(parse(args).is_err());
         }

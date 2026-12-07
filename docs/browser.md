@@ -179,6 +179,23 @@ FPS は、端末へ送った回数ではなく、表示されている Rex ウ�
 .\scripts\Measure-RexBrowserFps.ps1 -RexPid <専用GUIのPID> -ExpectedFocus idle -Seconds 10
 ```
 
+### 全 PNG 更新の高速キャプチャ試験
+
+Kitty の `--kitty-fast-capture` は、自動更新・スクロール中の撮影だけを `Page.captureScreenshot` の高速 PNG に切り替える比較用オプションです。既定は変更せず、どちらも全 PNG 転送です。初回表示・ページ遷移・リサイズなどの明示的な再描画は従来方式を使います。`--kitty-damage` は既に自動更新で高速 PNG を試すため併用できません。Sixel も対象外です。
+
+PNG は可逆ですが、圧縮率が下がると端末へ送るデータは増えます。CDP が利用できない、寸法が一致しない、または 750 ms 以内に返らない場合は、そのセッションの残りを従来方式に戻します。エンコーダ切替直後は、画素が同じでも PNG のバイト列が違うため 1 枚再送することがあります。
+
+**A/B 準備: 2026-12-07 20:44 JST。** `f3d09f0` に高速キャプチャと手動試験ページの未コミット変更を加えた同じビルドで、Rex の「TTB PNG A・通常撮影」（20:44:09）と「TTB PNG B・高速撮影」（20:44:11）を起動しました。時刻はトレースの作成時刻で、操作時刻ではありません。違いは B の `--kitty-fast-capture` だけです。
+
+```bat
+target\release\ttb.exe browse --trace-frames "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-a.log
+target\release\ttb.exe browse --trace-frames --kitty-fast-capture "https://rex-browser.invalid/fps.html?manual=1" 2>target\png-b.log
+```
+
+片方ずつ「10 秒間動かす」を押して、バーの追従を比較しました。ユーザーの所感は「あんまり大きくは変わらないかも？」でした。表示 FPS や入力から表示までの遅延は測っていません。
+
+各タブのトレースで、`op=redraw` で区切った区間のうち、自動更新を 25 枚以上含む 3 区間ずつを集計しました。通常 405 枚、高速 465 枚です。各フレームの `host_ms + send_ms` は通常 **p50 46.794 / p95 57.191 ms**、高速 **p50 40.716 / p95 46.396 ms**。wire の中央値は **50,798 → 89,328 B** でした。高速側のフォールバックは記録されていません。このページでは転送量が増えても書き出しまでの時間は短くなりましたが、端末に送ったフレーム数は実表示 FPS ではなく、撮影や転送と競合した入力の待ち時間も表しません。
+
 ## Windows Terminal の Sixel 試験実装
 
 ビルド後、Windows Terminal の専用タブで実行します。端末の自動判定はしません。`sixel` 単体は WebView2 SDK がなくても `cargo build --release` で試せます。

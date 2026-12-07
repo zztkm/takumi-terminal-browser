@@ -20,7 +20,8 @@ internal static class WebHost {
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [STAThread] static int Main(string[] args) {
         try {
-            if((args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage"))) || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
+            if(args.Length!=3 && !(args.Length==4 && (args[3]=="rgb" || args[3]=="damage" || args[3]=="fast-png")))return 2;
+            if(!Console.IsInputRedirected || !Console.IsOutputRedirected)return 2;
             // Releases carry the SDK DLLs beside the host; source builds use an absolute-path file.
             string native=AppDomain.CurrentDomain.BaseDirectory;
             string corePath=Path.Combine(native,"Microsoft.Web.WebView2.Core.dll");
@@ -45,7 +46,7 @@ internal static class WebHost {
 
 internal sealed class PageHost:Form {
     readonly string root; readonly Size pixels; readonly bool rawRgb, damage;
-    bool fastPng=true;
+    bool fastPng;
     const int MaxPng=40*1024*1024, MaxScreenshotJson=(MaxPng+2)/3*4+256;
     readonly JavaScriptSerializer screenshotJson=new JavaScriptSerializer(){MaxJsonLength=MaxScreenshotJson};
     readonly Stream stdout=Console.OpenStandardOutput();
@@ -65,6 +66,7 @@ internal sealed class PageHost:Form {
     protected override bool ShowWithoutActivation {get{return true;}}
     public PageHost(string root,Size pixels,string format){
         this.root=root;this.pixels=pixels;rawRgb=format=="rgb";damage=format=="damage";
+        fastPng=damage || format=="fast-png";
         FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
         AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
         Shown+=async delegate{await Loop();};
@@ -337,10 +339,9 @@ internal sealed class PageHost:Form {
     static int BigEndian(byte[] b,int i){return (b[i]<<24)|(b[i+1]<<16)|(b[i+2]<<8)|b[i+3];}
     static void ObserveLateFault(Task task){task.ContinueWith(t=>t.Exception,TaskContinuationOptions.OnlyOnFaulted);}
     async Task<MemoryStream> CapturePng(Size size,bool refresh){
-        // A faster lossless encoder is worthwhile here: the common reply is a
-        // tiny raw patch, not the larger fast-encoded PNG. Explicit operations
-        // and the full-frame/Sixel backends keep the existing snapshot API.
-        if(damage && refresh && fastPng){
+        // Try faster lossless encoding for damage or the opt-in full PNG mode.
+        // Explicit redraws and Sixel keep the existing snapshot API.
+        if(refresh && fastPng){
             try{
                 var pending=page.CallDevToolsProtocolMethodAsync("Page.captureScreenshot",
                     "{\"format\":\"png\",\"optimizeForSpeed\":true,\"fromSurface\":true,\"captureBeyondViewport\":false}");

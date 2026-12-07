@@ -10,13 +10,22 @@
   <h1>局所更新 FPS テスト</h1>
   <p>画面の小さなカウンターだけを毎フレーム更新します。</p>
   <canvas width="32" height="16" aria-label="計測用カウンター"></canvas>
+  <div id="manual" hidden>
+    <p><button type="button" id="start">10 秒間動かす</button></p>
+    <canvas width="200" height="16" aria-label="追従を見比べるためのバー"></canvas>
+  </div>
   <p>フォーム編集中の更新周期を測るときは、この欄にフォーカスしてください。
      <input aria-label="計測用フォーカス" value="focus only"></p>
 </main>
 <script>
   const c = document.querySelector('canvas').getContext('2d', {alpha: false});
   const field = document.querySelector('input');
+  const manual = new URLSearchParams(location.search).get('manual') === '1';
+  const controls = document.querySelector('#manual');
+  const start = document.querySelector('#start');
+  const motion = manual ? controls.querySelector('canvas').getContext('2d', {alpha: false}) : null;
   let counter = 0;
+  let started = 0;
   function tile(i, color) {
     c.fillStyle = color;
     c.fillRect(i * 8, 0, 8, 16);
@@ -31,7 +40,29 @@
     tile(2, encode(counter ^ 0xa5b));
     tile(3, document.activeElement === field ? '#f10dbd' : '#0df1c1');
     counter = (counter + 1) & 0xfff;
-    requestAnimationFrame(draw);
   }
-  draw();
+  function drawMotion(elapsed) {
+    motion.fillStyle = '#0a314e';
+    motion.fillRect(0, 0, 200, 16);
+    motion.fillStyle = '#ffca46';
+    motion.fillRect(Math.round((1 - Math.cos(elapsed * Math.PI / 900)) * 92), 0, 16, 16);
+  }
+  function tick(now) {
+    draw();
+    if (manual) drawMotion(now - started);
+    if (!manual || now - started < 10000) requestAnimationFrame(tick);
+    else start.disabled = false;
+  }
+  if (manual) {
+    controls.hidden = false;
+    draw();
+    drawMotion(0);
+    start.addEventListener('click', () => {
+      start.disabled = true;
+      started = performance.now();
+      requestAnimationFrame(tick);
+    });
+  } else {
+    tick(0);
+  }
 </script></html>

@@ -17,9 +17,10 @@ const CORE_DLL: &str = "Microsoft.Web.WebView2.Core.dll";
 const LOADER_DLL: &str = "WebView2Loader.dll";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIMIT: usize = 40 * 1024 * 1024;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Capture {
     Png,
+    FastPng,
     Rgb,
     Damage,
 }
@@ -43,7 +44,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let n = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
     let magic = match capture {
-        Capture::Png => b"RBW7",
+        Capture::Png | Capture::FastPng => b"RBW7",
         Capture::Rgb => b"RBW8",
         Capture::Damage => b"RBW9",
     };
@@ -194,6 +195,9 @@ impl Engine {
             .arg(h.to_string());
         match capture {
             Capture::Png => (),
+            Capture::FastPng => {
+                cmd.arg("fast-png");
+            }
             Capture::Rgb => {
                 cmd.arg("rgb");
             }
@@ -266,7 +270,17 @@ mod tests {
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_idle_canvas_refresh() -> io::Result<()> {
-        let mut e = Engine::start_at(&host_exe(), (320, 200), Capture::Png)?;
+        canvas_refresh(Capture::Png)
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_fast_png_refresh() -> io::Result<()> {
+        canvas_refresh(Capture::FastPng)
+    }
+
+    fn canvas_refresh(capture: Capture) -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (320, 200), capture)?;
         let home = e._dir.0.join("home");
         // Gate the one canvas paint until *after* we have the first PNG. No DOM
         // mutation, navigation, input command or manual "paint" makes it visible.
@@ -283,8 +297,25 @@ mod tests {
         )?;
         let initial = e.request("open https://rex-browser.invalid/canvas.html")?;
         assert_eq!(initial.size, Some((320, 200)));
-        let idle = e.request("refresh")?;
-        assert!(!idle.notice && idle.image.is_empty());
+        let base = if capture == Capture::FastPng {
+            // An explicit redraw and a fast refresh can encode the same pixels
+            // to different PNG bytes. Establish the auto-refresh baseline
+            // before releasing the canvas so a codec switch can't pass this test.
+            let f = e.request(super::super::REFRESH_SCROLL)?;
+            assert!(!f.notice && f.patch.is_none());
+            let idle = e.request(super::super::REFRESH_SCROLL)?;
+            assert!(!idle.notice && idle.image.is_empty());
+            if f.image.is_empty() {
+                initial.image
+            } else {
+                assert_eq!(f.size, Some((320, 200)));
+                f.image
+            }
+        } else {
+            let idle = e.request("refresh")?;
+            assert!(!idle.notice && idle.image.is_empty());
+            initial.image
+        };
         fs::write(home.join("signal.txt"), "go")?;
         let end = Instant::now() + Duration::from_secs(8);
         loop {
@@ -293,7 +324,8 @@ mod tests {
             assert!(!f.notice, "{}", f.status);
             if !f.image.is_empty() {
                 assert_eq!(f.size, Some((320, 200)));
-                assert_ne!(initial.image, f.image);
+                assert!(f.patch.is_none(), "full PNG mode cannot send a patch");
+                assert_ne!(base, f.image);
                 break;
             }
             assert!(Instant::now() < end, "no autonomous canvas update");
