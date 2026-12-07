@@ -5,15 +5,19 @@ use std::time::{Duration, Instant};
 const KITTY_IDLE: Duration = Duration::from_millis(100);
 const KITTY_ACTIVE: Duration = Duration::from_millis(33);
 const KITTY_GRACE: Duration = Duration::from_millis(200);
-const KITTY_EDIT_BURST: Duration = Duration::from_millis(16);
+const KITTY_INPUT_BURST: Duration = Duration::from_millis(16);
+const KITTY_SCROLL_TAIL: Duration = Duration::from_millis(120);
 const INPUT_WINDOW: Duration = Duration::from_millis(3);
 const SIXEL_IDLE: Duration = Duration::from_millis(200);
 const SIXEL_EDIT: Duration = Duration::from_millis(50);
+pub(super) const REFRESH: &str = "refresh";
+pub(super) const REFRESH_SCROLL: &str = "refresh-scroll";
 
 pub(super) struct RefreshClock {
     graphics: Graphics,
     pub next: Instant,
     active_until: Instant,
+    scroll_until: Option<Instant>,
 }
 impl RefreshClock {
     pub fn new(graphics: Graphics, now: Instant) -> Self {
@@ -25,15 +29,41 @@ impl RefreshClock {
             graphics,
             next: now + idle,
             active_until: now,
+            scroll_until: None,
         }
     }
 
     pub fn edited(&mut self, now: Instant) {
         let wait = match self.graphics {
-            Graphics::Kitty => KITTY_EDIT_BURST,
+            Graphics::Kitty => KITTY_INPUT_BURST,
             Graphics::Sixel => SIXEL_EDIT,
         };
         self.next = self.next.min(now + wait);
+    }
+
+    pub fn scrolled(&mut self, now: Instant) {
+        if self.graphics != Graphics::Kitty {
+            return;
+        }
+        if self.scroll_until.is_none() {
+            self.next = self.next.min(now + KITTY_INPUT_BURST);
+        }
+        // Extend the tail on input, without requesting a capture per wheel event.
+        self.scroll_until = Some(now + KITTY_SCROLL_TAIL);
+        self.active_until = self.active_until.max(now + KITTY_GRACE);
+    }
+
+    pub fn poll_command(&mut self, now: Instant) -> &'static str {
+        if let Some(until) = self.scroll_until {
+            // Take one last sample at or after the deadline. Compositor scroll
+            // can move without a LayerTree paint event, so don't rely on dirty.
+            if now >= until {
+                self.scroll_until = None;
+            }
+            REFRESH_SCROLL
+        } else {
+            REFRESH
+        }
     }
 
     pub fn redrawn(&mut self, now: Instant, editing: bool) {
@@ -41,6 +71,7 @@ impl RefreshClock {
             // A full redraw is already fresh. Re-evaluate the next animation
             // on its own merits instead of keeping an overdue tick.
             self.active_until = now;
+            self.scroll_until = None;
             self.next = now + if editing { KITTY_ACTIVE } else { KITTY_IDLE };
         }
     }
@@ -116,10 +147,41 @@ mod tests {
     }
 
     #[test]
+    fn kitty_scroll_samples_early_and_after_the_last_input_even_without_paint() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.scrolled(t + ms(1));
+        assert_eq!(c.next, t + ms(17));
+        assert_eq!(c.poll_command(c.next), REFRESH_SCROLL);
+        c.polled(c.next, t + ms(22), false, false);
+        c.scrolled(t + ms(23));
+        assert_eq!(c.next, t + ms(50)); // Keep the already scheduled tick during a burst.
+        assert_eq!(c.poll_command(c.next), REFRESH_SCROLL);
+        c.polled(c.next, t + ms(145), false, false); // Slow capture; do not queue missed ticks.
+        assert_eq!(c.next, t + ms(148));
+        assert_eq!(c.poll_command(c.next), REFRESH_SCROLL); // Final sample after 23 + 120.
+        c.polled(c.next, t + ms(150), false, false);
+        assert_eq!(c.poll_command(c.next), REFRESH);
+    }
+
+    #[test]
+    fn redraw_cancels_a_pending_scroll_sample() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.scrolled(t);
+        c.redrawn(t + ms(10), false);
+        assert_eq!(c.next, t + ms(110));
+        assert_eq!(c.poll_command(c.next), REFRESH);
+    }
+
+    #[test]
     fn sixel_keeps_its_post_capture_wait() {
         let t = Instant::now();
         let mut c = RefreshClock::new(Graphics::Sixel, t);
         assert_eq!(c.next, t + ms(200));
+        c.scrolled(t + ms(5));
+        assert_eq!(c.next, t + ms(200));
+        assert_eq!(c.poll_command(c.next), REFRESH);
         c.polled(t + ms(200), t + ms(250), false, true);
         assert_eq!(c.next, t + ms(450));
         c.edited(t + ms(260));

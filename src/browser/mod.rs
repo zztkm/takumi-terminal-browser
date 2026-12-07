@@ -11,7 +11,7 @@ use crate::{
 };
 use engine::{Capture, Engine, Frame};
 use keys::{Effect, State};
-use refresh::RefreshClock;
+use refresh::{REFRESH, REFRESH_SCROLL, RefreshClock};
 use std::{
     collections::VecDeque,
     io,
@@ -437,11 +437,15 @@ impl Screen {
     fn update(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<Update> {
         let started = self.trace_frames.then(Instant::now);
         let f = engine.request(cmd)?;
-        // Edits acknowledge focus before the next refresh. Empty frames on this
-        // path are intentional and don't replace the current page.
+        // Edits and deferred scrolls reply before the next refresh. Empty
+        // frames on this path are intentional and don't replace the page.
         let painted = !f.image.is_empty();
         if painted {
-            let op = if cmd == "refresh" { "refresh" } else { "edit" };
+            let op = match cmd {
+                REFRESH => "refresh",
+                REFRESH_SCROLL => "scroll",
+                _ => "edit",
+            };
             self.draw_measured(g, &f, op, started.map(|t| t.elapsed()))?;
             // A refresh may restore a full image after show() cleared it on a
             // host error. Future patches must use that newly painted base.
@@ -453,6 +457,30 @@ impl Screen {
             editing: f.edit_ready,
             painted,
         })
+    }
+    fn scroll(
+        &mut self,
+        g: Geometry,
+        engine: &mut Engine,
+        cmd: &str,
+        keyboard: &mut State,
+        refresh: &mut RefreshClock,
+    ) -> io::Result<()> {
+        if self.graphics == Graphics::Kitty && self.has_image {
+            keyboard.edit_reply(
+                self.update(g, engine, &format!("defer-scroll {cmd}"))?
+                    .editing,
+            );
+            refresh.scrolled(Instant::now());
+        } else {
+            // Keep Sixel and recovery without a base image on the full redraw path.
+            keyboard.edit_reply(self.show(g, engine, cmd)?);
+            if let State::Address(s) = keyboard {
+                self.line(g, &address_line(s, g.grid.0))?;
+            }
+            refresh.redrawn(Instant::now(), *keyboard == State::Editing);
+        }
+        Ok(())
     }
     fn show(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
         let started = self.trace_frames.then(Instant::now);
@@ -578,7 +606,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         let start = Instant::now();
         if start >= refresh.next {
             let painted = if screen.has_image {
-                let update = screen.update(g, &mut engine, "refresh")?;
+                let update = screen.update(g, &mut engine, refresh.poll_command(start))?;
                 keyboard.edit_reply(update.editing);
                 update.painted
             } else {
@@ -624,15 +652,13 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 let dy = wheel_delta(cell, delta, &mut pending);
                 if let Some((x, y)) = g.page_point(cell, viewport.origin, screen.bottom_reserved())
                 {
-                    keyboard.edit_reply(screen.show(
+                    screen.scroll(
                         g,
                         &mut engine,
                         &format!("wheel {x} {y} {dy}"),
-                    )?);
-                    if let State::Address(s) = &keyboard {
-                        screen.line(g, &address_line(s, g.grid.0))?;
-                    }
-                    refresh.redrawn(Instant::now(), keyboard == State::Editing);
+                        &mut keyboard,
+                        &mut refresh,
+                    )?;
                 }
                 continue;
             }
@@ -681,6 +707,10 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                     continue;
                 }
                 format!("open {s}")
+            }
+            Effect::Command(cmd @ ("up" | "down")) => {
+                screen.scroll(g, &mut engine, cmd, &mut keyboard, &mut refresh)?;
+                continue;
             }
             Effect::Command(cmd) => cmd.into(),
             Effect::Redraw => {

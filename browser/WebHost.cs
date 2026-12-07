@@ -107,7 +107,7 @@ internal sealed class PageHost:Form {
             if(!await done.Task)throw new IOException("Navigation failed");
         }finally{page.NavigationStarting-=start;page.NavigationCompleted-=finish;}
     }
-    const string ClickEdit="click-edit ", FormText="form-text ", FormKey="form-key ";
+    const string ClickEdit="click-edit ", FormText="form-text ", FormKey="form-key ", DeferScroll="defer-scroll ";
     const string Editable="(()=>{const e=document.activeElement;return !!e&&!e.matches(':disabled')&&!e.readOnly&&(e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&['text','search','url','email','tel'].includes(e.type)))})()";
     bool EditActive {get{return editing==navigation;}}
     async Task<bool> BeginText(){
@@ -366,10 +366,20 @@ internal sealed class PageHost:Form {
                         if(editNote==null)editPending=true;
                         Send(editNote??page.Source,Empty,EditActive,editNote!=null);continue;
                     }
-                    bool refresh=cmd=="refresh";
+                    if(!rawRgb && cmd.StartsWith(DeferScroll,StringComparison.Ordinal)){
+                        string scroll=cmd.Substring(DeferScroll.Length);
+                        if(scroll!="up" && scroll!="down" && !scroll.StartsWith("wheel ",StringComparison.Ordinal))throw new ArgumentException();
+                        await Act(scroll);
+                        // Return after dispatch: no settle sleep or snapshot on the input path.
+                        Send("",Empty,EditActive,false);continue;
+                    }
+                    bool scrollRefresh=!rawRgb && cmd=="refresh-scroll";
+                    bool refresh=cmd=="refresh" || scrollRefresh;
                     string note=null;
                     if(refresh){
-                        bool due=editPending || (watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000);
+                        // During a scroll burst the Rust clock requests bounded samples even
+                        // when compositor movement doesn't emit a LayerTree paint notification.
+                        bool due=scrollRefresh || editPending || (watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000);
                         if(!due){Send("",Empty,EditActive,false);continue;}
                     }else{
                         note=await Act(cmd);await Task.Delay(75); // snapshot, not a paint fence

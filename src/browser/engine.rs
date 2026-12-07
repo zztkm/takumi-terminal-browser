@@ -410,26 +410,54 @@ mod tests {
         fs::write(
             e._dir.0.join("home/wheel.html"),
             r#"<!doctype html>
-        <style>body{height:300vh}section{position:fixed;inset:0 auto auto 0;width:50vw;height:70vh;overflow:auto}article{height:240vh}a{position:fixed;right:0;top:0}</style>
+        <style>body{height:300vh;background:linear-gradient(#fff,#009)}section{position:fixed;inset:0 auto auto 0;width:50vw;height:70vh;overflow:auto}article{height:240vh;background:linear-gradient(#fff,#900)}a{position:fixed;right:0;top:0}</style>
         <section><article></article></section><a href="reader.html">Check</a><script>
         const box=document.querySelector('section'),link=document.querySelector('a');
         const report=()=>{link.href='reader.html?inner='+Number(box.scrollTop>0)+'&outer='+Number(scrollY>0)};
         box.onscroll=window.onscroll=report;report()</script>"#,
         )?;
-        for (commands, expected) in [
-            (&["wheel 40 40 120"][..], "inner=1&outer=0"),
-            (&["wheel 700 100 120"], "inner=0&outer=1"),
-            (&["wheel 40 40 120", "wheel 40 40 -384"], "inner=0&outer=0"),
-        ] {
-            e.request("open https://rex-browser.invalid/wheel.html")?;
-            for cmd in commands {
-                assert_eq!(e.request(cmd)?.size, Some((800, 500)));
+        for deferred in [false, true] {
+            for (commands, expected) in [
+                (&["wheel 40 40 120"][..], "inner=1&outer=0"),
+                (&["wheel 700 100 120"], "inner=0&outer=1"),
+                (&["wheel 40 40 120", "wheel 40 40 -384"], "inner=0&outer=0"),
+                (&["down"], "inner=0&outer=1"),
+            ] {
+                let initial = e.request("open https://rex-browser.invalid/wheel.html")?;
+                for cmd in commands {
+                    if deferred {
+                        let reply = e.request(&format!("defer-scroll {cmd}"))?;
+                        assert!(reply.image.is_empty() && !reply.notice);
+                    } else {
+                        assert_eq!(e.request(cmd)?.size, Some((800, 500)));
+                    }
+                }
+                if deferred {
+                    let moved = expected != "inner=0&outer=0";
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        let f = e.request(super::super::REFRESH_SCROLL)?;
+                        assert!(!f.notice, "{}", f.status);
+                        if !moved {
+                            break; // The page may already have returned to its initial pixels.
+                        }
+                        if !f.image.is_empty() && f.image != initial.image {
+                            assert_eq!(f.size, Some((800, 500)));
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "deferred scroll did not produce new pixels"
+                        );
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                e.request("next")?;
+                assert_eq!(
+                    e.request("follow")?.status,
+                    format!("https://rex-browser.invalid/reader.html?{expected}")
+                );
             }
-            e.request("next")?;
-            assert_eq!(
-                e.request("follow")?.status,
-                format!("https://rex-browser.invalid/reader.html?{expected}")
-            );
         }
         Ok(())
     }
