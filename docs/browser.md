@@ -227,6 +227,16 @@ target\release\ttb.exe browse --trace-frames "https://rex-browser.invalid/input-
 
 早めに届いた入力は中央値で短くなりましたが、遅めの文字入力では中央値は改善しませんでした。アプリが撮影結果を待たなくても、WebView2 内部の待ちまでは解消できないことが分かります。今回のローカル計測と Rex のログは `target/ttb-async-refresh-ab.sdYD9E/` にあります。
 
+### 重いページのスクロールを実画面で観測する
+
+同じ Rex セッションに検証タブをフォーカスなしで追加し、`https://rex-browser.invalid/input-latency.html?stress=1&probe=1` を開きます。通常 PNG と `--kitty-fast-capture` で比較する場合は、同じペイン寸法で片方ずつ観測します（`--trace-frames` は stderr に保存）。既に開いているシェルで下記を実行し、待機中に検証タブを自分で選んでから、計測時間中にホイールを回してください。
+
+```powershell
+.\scripts\Measure-RexBrowserScroll.ps1 -RexPid <Rex GUI の PID> -NewSamplesCsv target\scroll-a.csv -DelaySeconds 5
+```
+
+スクリプトはウィンドウを開いたり、フォーカスを移動したり、マウス入力を送ったりしません。ページ上の色マーカーが示すスクロール位置を可視画面から読み、取得時刻と位置を CSV に保存します。検出した位置変化の回数・間隔は、手動操作の休止を含み、描画 FPS や入力から表示までの遅延ではありません。通常と高速 PNG の手動比較は未実施です。
+
 ## Windows Terminal の Sixel 試験実装
 
 ビルド後、Windows Terminal の専用タブで実行します。端末の自動判定はしません。`sixel` 単体は WebView2 SDK がなくても `cargo build --release` で試せます。
