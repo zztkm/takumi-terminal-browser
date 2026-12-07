@@ -17,7 +17,7 @@ ttb browse                   # Rex (Kitty Graphics, the default)
 ttb browse --graphics sixel  # Windows Terminal (experimental)
 ```
 
-TTB doesn't detect your terminal automatically. Append an HTTP or HTTPS URL to open it; otherwise TTB opens the bundled offline home page. Press `Ctrl+C` to quit. Run `ttb browse --help` for options.
+TTB doesn't detect your terminal automatically. Append an HTTP or HTTPS URL to open it; otherwise TTB opens the bundled offline home page. Open the URL prompt with `Ctrl+l`, `Alt+d`, or `F6`. Use `Alt+Left` / `Alt+Right` to go back / forward, and `F5` or `Ctrl+r` to reload. Press `Ctrl+C` to quit. Run `ttb browse --help` for options.
 
 TTB is not a general-purpose browser. It does not support IME input, authentication, or downloads, and it does not isolate network access.
 

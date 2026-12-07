@@ -33,6 +33,8 @@ Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 Kitty full-PNG auto-capture runs alongside input by default.
 --trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
+Open the URL prompt with Ctrl+l, Alt+d or F6 (Enter to navigate, Esc to cancel).
+Go back/forward with Alt+Left/Alt+Right and reload with F5 or Ctrl+r. No --vim needed.
 Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
 Esc leaves the field without undoing edits; Enter and Tab behave as form keys.
 Vim shortcuts are off by default. Pass --vim to enable the single-letter commands:
@@ -792,7 +794,13 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 screen.dismiss(g)?;
                 continue;
             }
-            Effect::ShowAddress => {
+            Effect::ShowAddress { blur } => {
+                if blur {
+                    // Leave form editing without undoing input. Dismissing the
+                    // address prompt must not let a refresh restore that focus.
+                    screen.show(g, &mut engine, "end-text")?;
+                    refresh.redrawn(Instant::now(), false);
+                }
                 if let State::Address(s) = &keyboard {
                     screen.line(g, &address_line(s, g.grid.0))?;
                 }

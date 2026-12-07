@@ -12,7 +12,9 @@ inductive State where
 abbrev Result := State × String
 
 def inNormal (vim ready : Bool) (u : Nat) : Result :=
-  if u = 9 then (.normal, "tab")
+  if u = 12 then (.address [], "draft")
+  else if u = 18 then (.normal, "reload")
+  else if u = 9 then (.normal, "tab")
   else if u = 13 then (.normal, "follow")
   else if u = 27 then (.normal, "dismiss")
   else if vim then
@@ -41,7 +43,9 @@ def inAddress (xs : List Char) (u n : Nat) : Result :=
 
 -- The WebView owns the value/caret. These are effects, not an emulated text buffer.
 def inEditing (u n : Nat) : Result :=
-  if u = 27 then (.normal, "end-text")
+  if u = 12 then (.address [], "blur+draft")
+  else if u = 18 then (.editing, "reload")
+  else if u = 27 then (.normal, "end-text")
   else if u = 8 ∨ u = 127 then (.editing, s!"key:8:{min n 64}")
   else if u = 9 ∨ u = 13 then (.editing, s!"key:{u}:1")
   else if 32 ≤ u ∧ u ≤ 126 then (.editing, s!"text:{u}:{min n 1024}")
@@ -61,9 +65,11 @@ theorem plain_printable (u n : Nat) (ready : Bool) (lo : 32 ≤ u) (_hi : u ≤ 
     step false ready .normal u n = (.normal, "ignore") := by
   have h3 : u ≠ 3 := by omega
   have h9 : u ≠ 9 := by omega
+  have h12 : u ≠ 12 := by omega
   have h13 : u ≠ 13 := by omega
+  have h18 : u ≠ 18 := by omega
   have h27 : u ≠ 27 := by omega
-  by_cases h : n = 0 <;> simp [step, inNormal, h, h3, h9, h13, h27]
+  by_cases h : n = 0 <;> simp [step, inNormal, h, h3, h9, h12, h13, h18, h27]
 
 def runKeys (vim ready : Bool) (s : State) : List (Nat × Nat) → State × List String
   | [] => (s, [])

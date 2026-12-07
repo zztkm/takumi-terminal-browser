@@ -42,8 +42,11 @@ fn decode(r: &Record) -> Option<InputEvent> {
         1 => {
             // SAFETY: KEY_EVENT_RECORD was selected by EventType.
             let k = unsafe { r.event.key };
-            // Navigation/edit keys need their virtual key even with UnicodeChar=0.
-            let visible = k.unit != 0 || matches!(k.virtual_key, 8 | 9 | 13 | 27 | 35..=40 | 46);
+            // Navigation/edit keys and browser shortcuts may have UnicodeChar=0.
+            let visible = k.unit != 0
+                || matches!(k.virtual_key, 8 | 9 | 13 | 27 | 35..=40 | 46 | 0x74..=0x75)
+                || (k.modifiers & 0x0c != 0 && matches!(k.virtual_key, 0x4c | 0x52)) // Ctrl+L/R
+                || (k.modifiers & 0x03 != 0 && k.virtual_key == 0x44); // Alt+D
             (k.down != 0 && visible).then_some(InputEvent::Key(KeyPress {
                 unit: k.unit,
                 repeat: k.repeat,
@@ -304,6 +307,44 @@ fn browser_decodes_virtual_edit_keys_without_unicode() {
     );
     assert_eq!(decode_key(46, 0), None);
     assert_eq!(decode_key(17, 1), None);
+}
+
+#[test]
+fn browser_decodes_native_shortcuts_without_unicode() {
+    for (virtual_key, modifiers) in [
+        (0x4c, 0x08),
+        (0x52, 0x04),
+        (0x44, 0x02),
+        (0x25, 0x02),
+        (0x27, 0x02),
+        (0x74, 0),
+        (0x75, 0),
+    ] {
+        let decode_key = |down| {
+            decode(&Record {
+                kind: 1,
+                event: Event {
+                    key: KeyEvent {
+                        virtual_key,
+                        down,
+                        repeat: 1,
+                        modifiers,
+                        ..KeyEvent::default()
+                    },
+                },
+            })
+        };
+        assert_eq!(
+            decode_key(1),
+            Some(InputEvent::Key(KeyPress {
+                unit: 0,
+                repeat: 1,
+                virtual_key,
+                modifiers,
+            }))
+        );
+        assert_eq!(decode_key(0), None);
+    }
 }
 
 #[test]

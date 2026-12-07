@@ -720,6 +720,10 @@ mod tests {
         assert_ne!(reader.image, home.image);
         assert_eq!(e.request("back")?.status, home.status);
         assert_eq!(e.request("forward")?.status, reader.status);
+        let reloaded = e.request("reload")?;
+        assert_eq!(reloaded.status, reader.status);
+        assert_eq!(reloaded.size, Some((800, 500)));
+        assert!(!reloaded.notice);
         assert_eq!(e.request("resize 640x360")?.size, Some((640, 360)));
         assert!(e.request("open file:///C:/")?.image.is_empty());
         assert_eq!(e.request("paint")?.status, reader.status);

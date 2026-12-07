@@ -33,6 +33,7 @@ ttb browse --graphics sixel https://example.org/
 
 - 左クリックでリンクを開き、ホイールでスクロールします。`Tab` / `Shift+Tab` でフォーカスを移動し、`Enter` でリンクやボタンを押します。
 - 通常モードではテキスト欄にフォーカスすると ASCII を直接入力でき、Backspace や矢印キーで編集できます。ページの描画は入力しなくても更新されます。
+- `Ctrl+l` / `Alt+d` / `F6` で URL 入力、`Alt+←` / `Alt+→` で戻る / 進む、`F5` / `Ctrl+r` で再読み込みします。
 - `Ctrl+C` で終了します。Vim 風の単キー操作（`j/k` でスクロール、`o` で URL 入力、`q` で終了）は `--vim` を指定した場合だけ有効です。
 
 [詳しい操作と描画方式ごとの制限](docs/browser.md) · オプション一覧: `ttb browse --help`

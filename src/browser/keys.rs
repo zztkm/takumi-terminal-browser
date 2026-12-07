@@ -4,6 +4,9 @@ use crate::console::KeyPress;
 pub(super) const ADDRESS_LIMIT: usize = 4096;
 pub(super) const TEXT_BURST: usize = 1024;
 const KEY_BURST: u16 = 64;
+const ALT: u32 = 0x03;
+const CTRL: u32 = 0x0c;
+const SHIFT: u32 = 0x10;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum State {
@@ -17,7 +20,7 @@ pub(super) enum Effect {
     Ignore,
     Quit,
     Dismiss,
-    ShowAddress,
+    ShowAddress { blur: bool },
     Open(String),
     BeginText,
     EndText,
@@ -43,7 +46,7 @@ fn edit_code(k: KeyPress) -> Option<u16> {
 
 pub(super) fn text_byte(k: KeyPress) -> Option<u8> {
     (k.repeat != 0
-        && k.modifiers & 0x0f == 0
+        && k.modifiers & (ALT | CTRL) == 0
         && edit_code(k).is_none()
         && (32..=126).contains(&k.unit))
     .then_some(k.unit as u8)
@@ -73,13 +76,41 @@ impl State {
             return Quit;
         }
         let escape = unit == 27 || virtual_key == 27;
-        let shift = modifiers & 16 != 0;
+        // Ignore lock and enhanced-key flags when matching shortcut chords.
+        let mods = modifiers & (ALT | CTRL | SHIFT);
+        let shift = mods & SHIFT != 0;
+        if !matches!(self, Self::Address(_)) {
+            let ctrl_only = mods != 0 && mods & !CTRL == 0;
+            // A Ctrl chord can arrive with a native key code or only a C0 character.
+            let ctrl = |letter: u8| {
+                let control = u16::from(letter & 0x1f);
+                (unit == control && mods == 0)
+                    || (ctrl_only && (unit == control || virtual_key == u16::from(letter)))
+            };
+            let alt_only = mods != 0 && mods & !ALT == 0;
+            let alt_d = alt_only && virtual_key == u16::from(b'D');
+            let f6 = mods == 0 && virtual_key == 0x75;
+            if ctrl(b'L') || alt_d || f6 {
+                let blur = *self == Self::Editing;
+                *self = Self::Address(String::new());
+                return ShowAddress { blur };
+            }
+            if alt_only && virtual_key == 0x25 {
+                return Command("back");
+            }
+            if alt_only && virtual_key == 0x27 {
+                return Command("forward");
+            }
+            if ctrl(b'R') || (mods == 0 && virtual_key == 0x74) {
+                return Command("reload");
+            }
+        }
         if *self == Self::Editing {
             if escape {
                 *self = Self::Normal;
                 return EndText;
             }
-            if modifiers & 0x0f != 0 {
+            if mods & (ALT | CTRL) != 0 {
                 // Ctrl/Alt combinations aren't forwarded.
                 return Ignore;
             }
@@ -108,6 +139,9 @@ impl State {
                 *self = Self::Normal;
                 return Dismiss;
             }
+            if mods & (ALT | CTRL) != 0 {
+                return Ignore;
+            }
             return match unit {
                 13 => {
                     let effect = Open(std::mem::take(s));
@@ -116,12 +150,12 @@ impl State {
                 }
                 8 | 127 => {
                     s.truncate(s.len().saturating_sub(usize::from(repeat)));
-                    ShowAddress
+                    ShowAddress { blur: false }
                 }
                 33..=126 => {
                     let n = usize::from(repeat).min(ADDRESS_LIMIT - s.len());
                     s.extend(std::iter::repeat_n(char::from(unit as u8), n));
-                    ShowAddress
+                    ShowAddress { blur: false }
                 }
                 _ => Ignore,
             };
@@ -134,7 +168,7 @@ impl State {
         }
         match unit {
             13 => Command("follow"),
-            _ if !vim => Ignore,
+            _ if !vim || mods & (ALT | CTRL) != 0 => Ignore,
             113 => {
                 *self = Self::Stopped;
                 Quit
@@ -149,7 +183,7 @@ impl State {
             105 => BeginText,
             111 => {
                 *self = Self::Address(String::new());
-                ShowAddress
+                ShowAddress { blur: false }
             }
             _ => Ignore,
         }
@@ -173,12 +207,131 @@ mod tests {
             let (effect, next) = match unit {
                 3 => (Effect::Quit, State::Stopped),
                 9 => (Effect::Focus(false), State::Normal),
+                12 => (
+                    Effect::ShowAddress { blur: false },
+                    State::Address(String::new()),
+                ),
                 13 => (Effect::Command("follow"), State::Normal),
+                18 => (Effect::Command("reload"), State::Normal),
                 27 => (Effect::Dismiss, State::Normal),
                 _ => (Effect::Ignore, State::Normal),
             };
             assert_eq!(state.press(false, key(unit, 1)), effect, "unit {unit}");
             assert_eq!(state, next);
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_work_in_both_modes_and_leave_the_url_draft_alone() {
+        let native = |virtual_key, modifiers| KeyPress {
+            virtual_key,
+            modifiers,
+            ..key(0, u16::MAX)
+        };
+        let ctrl_l = native(b'L'.into(), 0x08 | 0x80); // Left Ctrl and Caps Lock
+        let address_keys = [
+            ctrl_l,
+            native(b'D'.into(), 0x02),
+            KeyPress {
+                unit: b'd'.into(),
+                ..native(b'D'.into(), 0x02)
+            },
+            native(0x75, 0),
+        ];
+        let commands = [
+            (native(0x25, 0x02 | 0x100), "back"), // Left Alt and enhanced key
+            (native(0x27, 0x01), "forward"),
+            (native(b'R'.into(), 0x04), "reload"),
+            (native(0x74, 0x20), "reload"), // Num Lock does not count as a modifier
+        ];
+        for vim in [false, true] {
+            let mut state = State::Normal;
+            for (shortcut, cmd) in commands {
+                assert_eq!(state.press(vim, shortcut), Effect::Command(cmd));
+                assert_eq!(state, State::Normal);
+                state.edit_reply(true);
+                assert_eq!(state.press(vim, shortcut), Effect::Command(cmd));
+                assert_eq!(state, State::Editing); // The host reports whether focus survived.
+                state.edit_reply(false);
+            }
+            for shortcut in address_keys {
+                assert_eq!(
+                    state.press(vim, shortcut),
+                    Effect::ShowAddress { blur: false }
+                );
+                assert_eq!(state.press(vim, key(27, 1)), Effect::Dismiss);
+                state.edit_reply(true);
+                assert_eq!(
+                    state.press(vim, shortcut),
+                    Effect::ShowAddress { blur: true }
+                );
+                assert_eq!(state.press(vim, key(27, 1)), Effect::Dismiss);
+            }
+            state.edit_reply(true);
+            assert_eq!(state.press(vim, ctrl_l), Effect::ShowAddress { blur: true });
+            state.edit_reply(true); // A refresh reply must not switch focus out of the draft.
+            assert_eq!(
+                state.press(vim, key(b'x'.into(), 1)),
+                Effect::ShowAddress { blur: false }
+            );
+            for shortcut in address_keys.into_iter().chain(commands.map(|(k, _)| k)) {
+                assert_eq!(state.press(vim, shortcut), Effect::Ignore);
+            }
+            assert_eq!(state, State::Address("x".into()));
+            assert_eq!(state.press(vim, key(27, 1)), Effect::Dismiss);
+            assert_eq!(
+                state.press(vim, ctrl_l),
+                Effect::ShowAddress { blur: false }
+            );
+            for b in b"https://example.org/" {
+                assert_eq!(
+                    state.press(vim, key((*b).into(), 1)),
+                    Effect::ShowAddress { blur: false }
+                );
+            }
+            assert_eq!(
+                state.press(vim, key(13, 1)),
+                Effect::Open("https://example.org/".into())
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_chords_do_not_trigger_navigation() {
+        let native = |virtual_key, modifiers| KeyPress {
+            virtual_key,
+            modifiers,
+            ..key(0, 1)
+        };
+        for vim in [false, true] {
+            let mut state = State::Normal;
+            for other in [
+                native(0x4c, 0),
+                native(0x4c, 0x09),        // AltGr
+                native(0x4c, 0x18),        // Ctrl+Shift
+                native(0x25, 0x08),        // Ctrl+Left
+                native(0x27, 0x12),        // Alt+Shift+Right
+                native(0x74, 0x08),        // Ctrl+F5 is not a normal reload
+                native(0x75, 0x10),        // Shift+F6
+                native(b'R'.into(), 0x18), // Ctrl+Shift+R is not a normal reload
+                key(2, 1),                 // No Ctrl+B or Ctrl+F history bindings
+                key(6, 1),
+                KeyPress {
+                    unit: b'b'.into(),
+                    ..native(b'B'.into(), 0x08)
+                },
+                KeyPress {
+                    unit: b'f'.into(),
+                    ..native(b'F'.into(), 0x08)
+                },
+                KeyPress {
+                    repeat: 0,
+                    ..native(0x74, 0)
+                },
+            ] {
+                assert_eq!(state.press(vim, other), Effect::Ignore);
+                assert_eq!(state, State::Normal);
+            }
         }
     }
 
@@ -240,13 +393,16 @@ mod tests {
         assert_eq!(state.press(false, native(13, 1)), Effect::Command("follow"));
         assert_eq!(
             state.press(true, key(u16::from(b'o'), 1)),
-            Effect::ShowAddress
+            Effect::ShowAddress { blur: false }
         );
         assert_eq!(
             state.press(true, key(u16::from(b'x'), 4)),
-            Effect::ShowAddress
+            Effect::ShowAddress { blur: false }
         );
-        assert_eq!(state.press(true, native(8, 2)), Effect::ShowAddress);
+        assert_eq!(
+            state.press(true, native(8, 2)),
+            Effect::ShowAddress { blur: false }
+        );
         assert_eq!(state.press(true, native(13, 1)), Effect::Open("xx".into()));
         assert_eq!(state, State::Normal);
     }
@@ -258,7 +414,7 @@ mod tests {
         ) {
             use proptest::{prop_assert, prop_assert_eq};
             let mut state = State::Normal;
-            assert_eq!(state.press(true, key(111, 1)), Effect::ShowAddress);
+            assert_eq!(state.press(true, key(111, 1)), Effect::ShowAddress { blur: false });
             let mut model = Vec::new();
             for (byte, count, action) in ops {
                 let mut input = key(u16::from(byte), count);
@@ -273,7 +429,7 @@ mod tests {
                 if count == 0 || action == 4 {
                     prop_assert_eq!(effect, Effect::Ignore);
                 } else {
-                    prop_assert_eq!(effect, Effect::ShowAddress);
+                    prop_assert_eq!(effect, Effect::ShowAddress { blur: false });
                     if action == 0 {
                         model.resize((model.len() + usize::from(count)).min(4096), byte);
                     } else {
@@ -313,7 +469,8 @@ mod tests {
                         Effect::Ignore => "ignore".into(),
                         Effect::Quit => "quit".into(),
                         Effect::Dismiss => "dismiss".into(),
-                        Effect::ShowAddress => "draft".into(),
+                        Effect::ShowAddress { blur: false } => "draft".into(),
+                        Effect::ShowAddress { blur: true } => "blur+draft".into(),
                         Effect::Command(cmd) => cmd.into(),
                         Effect::Redraw => "redraw".into(),
                         Effect::BeginText => {
