@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><title>入力応答の比較</title>
+<style>
+  html { background: #152039; color: #f3f6ff; font: 112% system-ui }
+  body { margin: 0 }
+  header { position: sticky; top: 0; z-index: 1; padding: 1rem; background: #213250 }
+  h1 { margin: 0 0 .5rem; font-size: 1.3rem }
+  label { margin-left: .6rem }
+  button, input { font: inherit }
+  input:focus { outline: .15rem solid #ffd352 }
+  canvas { display: block; width: 100%; height: .6rem; margin-top: .7rem }
+  main { padding: 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .7rem }
+  article { padding: .8rem; min-height: 5rem; border: 1px solid #5c739b; border-radius: .3rem; background: #263754 }
+  article:nth-child(even) { background: #2d4061 }
+  .stress article { background: linear-gradient(125deg,#435dcf81,#18304fb7), repeating-linear-gradient(37deg,#22436d,#40608a 8px,#304e76 15px) }
+</style>
+<header>
+  <h1>入力応答の比較</h1>
+  <p>バーが動いている間に入力欄へ続けて打つか、下のカードの上でホイールを回してください。</p>
+  <button id="start" type="button">10 秒間動かす</button>
+  <label>試し書き <input id="field" type="text" autocomplete="off"></label>
+  <canvas width="480" height="8" aria-label="10 秒の動作ゲージ"></canvas>
+</header>
+<main></main>
+<script>
+  const main = document.querySelector('main');
+  main.classList.toggle('stress', new URLSearchParams(location.search).get('stress') === '1');
+  for (let n = 1; n <= 96; n++) {
+    const card = document.createElement('article');
+    const title = document.createElement('strong');
+    title.textContent = `カード ${n}`;
+    const text = document.createElement('p');
+    text.textContent = 'ホイールを回すと、異なるカードが順に表示されます。';
+    card.append(title, text);
+    main.append(card);
+  }
+  const button = document.querySelector('#start');
+  const canvas = document.querySelector('canvas');
+  const ctx = canvas.getContext('2d', {alpha: false});
+  const duration = 10000;
+  function draw(progress) {
+    ctx.fillStyle = '#152039';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#ffd352';
+    ctx.fillRect(0, 0, Math.round(canvas.width * progress), canvas.height);
+  }
+  draw(0);
+  let start;
+  function tick(now) {
+    const progress = Math.min(1, Math.max(0, (now - start) / duration));
+    draw(progress);
+    if (progress < 1) requestAnimationFrame(tick);
+    else button.disabled = false;
+  }
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    start = performance.now();
+    requestAnimationFrame(tick);
+  });
+</script></html>

@@ -21,6 +21,7 @@ const LIMIT: usize = 40 * 1024 * 1024;
 pub(super) enum Capture {
     Png,
     FastPng,
+    AsyncPng { fast: bool },
     Rgb,
     Damage,
 }
@@ -31,6 +32,7 @@ pub(super) struct Patch {
 }
 pub(super) struct Frame {
     pub edit_ready: bool,
+    pub capture_pending: bool,
     pub status: String,
     pub notice: bool,
     pub image: Vec<u8>,
@@ -45,6 +47,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
     let magic = match capture {
         Capture::Png | Capture::FastPng => b"RBW7",
+        Capture::AsyncPng { .. } => b"RBA1",
         Capture::Rgb => b"RBW8",
         Capture::Damage => b"RBW9",
     };
@@ -54,7 +57,13 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
         ));
     }
     let delta = flags & 4 != 0;
-    if flags > 7 || delta && !matches!(capture, Capture::Damage) || text > 4096 || n > LIMIT {
+    let capture_pending = flags & 8 != 0;
+    let valid_flags = match capture {
+        Capture::AsyncPng { .. } if capture_pending => flags & !9 == 0 && text == 0 && n == 0,
+        Capture::Damage => flags & !7 == 0,
+        _ => flags & !3 == 0,
+    };
+    if !valid_flags || text > 4096 || n > LIMIT {
         return Err(bad("invalid WebView2 frame header"));
     }
     let mut msg = vec![0; text];
@@ -100,6 +109,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     let size = raw_size.or_else(|| png_size(&image));
     Ok(Frame {
         edit_ready: flags & 1 != 0,
+        capture_pending,
         notice: flags & 2 != 0,
         status: String::from_utf8_lossy(&msg).into_owned(),
         image,
@@ -143,6 +153,10 @@ impl Workspace {
         fs::write(
             home.join("fps.html"),
             include_bytes!("../../browser/home/fps.html"),
+        )?;
+        fs::write(
+            home.join("input-latency.html"),
+            include_bytes!("../../browser/home/input-latency.html"),
         )?;
         Ok(dir)
     }
@@ -198,6 +212,9 @@ impl Engine {
             Capture::FastPng => {
                 cmd.arg("fast-png");
             }
+            Capture::AsyncPng { fast } => {
+                cmd.arg(if fast { "async-fast-png" } else { "async-png" });
+            }
             Capture::Rgb => {
                 cmd.arg("rgb");
             }
@@ -236,9 +253,19 @@ impl Engine {
             .ok_or_else(|| bad("closed WebView2 host"))?;
         writeln!(input, "{cmd}")?;
         input.flush()?;
-        self.rx
+        let frame = self
+            .rx
             .recv_timeout(Duration::from_secs(25))
-            .map_err(|_| bad("WebView2 response timeout or disconnection"))?
+            .map_err(|_| bad("WebView2 response timeout or disconnection"))??;
+        if frame.capture_pending
+            && !matches!(
+                cmd,
+                super::REFRESH | super::REFRESH_SCROLL | super::POLL_REFRESH
+            )
+        {
+            return Err(bad("unexpected pending WebView2 capture"));
+        }
+        Ok(frame)
     }
 }
 impl Drop for Engine {
@@ -279,6 +306,110 @@ mod tests {
         canvas_refresh(Capture::FastPng)
     }
 
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_async_png_canvas_idle() -> io::Result<()> {
+        canvas_refresh(Capture::AsyncPng { fast: false })
+    }
+
+    #[test]
+    fn async_refresh_header_has_a_distinct_empty_pending_reply() {
+        let capture = Capture::AsyncPng { fast: false };
+        let mut header = *b"RBA1\0\0\0\0\0\0\0\0\x09\0\0\0";
+        let pending = read_frame(&mut header.as_slice(), capture).unwrap();
+        assert!(pending.capture_pending && pending.edit_ready);
+        assert!(read_frame(&mut header.as_slice(), Capture::Png).is_err());
+        for (index, value) in [(4, 1), (8, 1), (12, 10), (12, 12), (12, 16)] {
+            let mut invalid = header;
+            invalid[index] = value;
+            assert!(read_frame(&mut invalid.as_slice(), capture).is_err());
+        }
+        header[12] = 0;
+        assert!(
+            !read_frame(&mut header.as_slice(), capture)
+                .unwrap()
+                .capture_pending
+        );
+    }
+
+    fn poll_until_ready(e: &mut Engine) -> io::Result<Frame> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = e.request(super::super::POLL_REFRESH)?;
+            if !frame.capture_pending {
+                return Ok(frame);
+            }
+            assert!(Instant::now() < end, "asynchronous refresh did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_async_png_input_and_invalidation() -> io::Result<()> {
+        for fast in [false, true] {
+            let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::AsyncPng { fast })?;
+            let url = "https://rex-browser.invalid/async-input.html";
+            fs::write(
+                e._dir.0.join("home/async-input.html"),
+                r#"<!doctype html><style>
+                html {height:400vh;background:linear-gradient(white,#125)}
+                form {position:fixed;inset:0 0 auto} input {caret-color:transparent;width:50%}
+                </style><form action="reader.html"><input name="note"><button>Submit</button></form>"#,
+            )?;
+            let initial = e.request(&format!("open {url}"))?;
+            assert_eq!(initial.size, Some((800, 500)));
+            let focus = e.request("click-focus 120 10")?;
+            assert!(focus.edit_ready && !focus.notice && focus.image.is_empty());
+            assert!(e.request("refresh-scroll")?.capture_pending);
+            // Submit inputs without pulling the pending image. Only a poll may
+            // return that image, regardless of when WebView2 finished it.
+            for cmd in [
+                "form-text alpha",
+                "defer-scroll wheel 600 250 120",
+                "form-text bravo",
+            ] {
+                let f = e.request(cmd)?;
+                assert!(f.edit_ready && !f.notice && !f.capture_pending && f.image.is_empty());
+            }
+            let mut snapshot = poll_until_ready(&mut e)?;
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(!snapshot.notice && snapshot.edit_ready && snapshot.patch.is_none());
+                if let Some(size) = snapshot.size {
+                    assert_eq!(size, (800, 500));
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "input did not produce a follow-up image"
+                );
+                assert!(e.request("refresh-scroll")?.capture_pending);
+                snapshot = poll_until_ready(&mut e)?;
+            }
+            assert!(e.request("refresh-scroll")?.capture_pending);
+            let submit = e.request("form-key 13 1 0")?;
+            assert!(!submit.notice && !submit.edit_ready && submit.image.is_empty());
+            assert_eq!(
+                submit.status,
+                "https://rex-browser.invalid/reader.html?note=alphabravo"
+            );
+            // Enter navigates without taking a synchronous snapshot. The old
+            // capture must be discarded and the destination must get a refresh.
+            let discarded = poll_until_ready(&mut e)?;
+            assert!(!discarded.notice && !discarded.edit_ready && discarded.image.is_empty());
+            assert!(e.request("refresh")?.capture_pending);
+            let page = poll_until_ready(&mut e)?;
+            assert_eq!(page.status, submit.status);
+            assert_eq!(page.size, Some((800, 500)));
+            assert!(e.request("refresh-scroll")?.capture_pending);
+            let resized = e.request("resize 640x384")?;
+            assert_eq!(resized.size, Some((640, 384)));
+            assert!(poll_until_ready(&mut e)?.image.is_empty());
+        }
+        Ok(())
+    }
+
     fn canvas_refresh(capture: Capture) -> io::Result<()> {
         let mut e = Engine::start_at(&host_exe(), (320, 200), capture)?;
         let home = e._dir.0.join("home");
@@ -297,6 +428,14 @@ mod tests {
         )?;
         let initial = e.request("open https://rex-browser.invalid/canvas.html")?;
         assert_eq!(initial.size, Some((320, 200)));
+        let refresh = |e: &mut Engine| {
+            let reply = e.request("refresh")?;
+            if reply.capture_pending {
+                poll_until_ready(e)
+            } else {
+                Ok(reply)
+            }
+        };
         let base = if capture == Capture::FastPng {
             // An explicit redraw and a fast refresh can encode the same pixels
             // to different PNG bytes. Establish the auto-refresh baseline
@@ -312,7 +451,7 @@ mod tests {
                 f.image
             }
         } else {
-            let idle = e.request("refresh")?;
+            let idle = refresh(&mut e)?;
             assert!(!idle.notice && idle.image.is_empty());
             initial.image
         };
@@ -320,7 +459,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(8);
         loop {
             thread::sleep(Duration::from_millis(200));
-            let f = e.request("refresh")?;
+            let f = refresh(&mut e)?;
             assert!(!f.notice, "{}", f.status);
             if !f.image.is_empty() {
                 assert_eq!(f.size, Some((320, 200)));
@@ -332,7 +471,7 @@ mod tests {
         }
         // Once the change was sent, subsequent checks don't retransmit the page.
         thread::sleep(Duration::from_millis(300));
-        let settled = e.request("refresh")?;
+        let settled = refresh(&mut e)?;
         assert!(!settled.notice && settled.image.is_empty());
         Ok(())
     }

@@ -24,12 +24,14 @@ use takumi_terminal_browser::{
     sixel,
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--trace-frames] [--vim] [http(s)://URL]
+const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--kitty-sync-refresh] [--trace-frames] [--vim] [http(s)://URL]
 Requires WebView2 Evergreen Runtime. Extract the full release ZIP or build with scripts/Build-Browser.ps1.
 Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 --kitty-damage enables experimental partial redraws on Rex.
 --kitty-fast-capture tries faster lossless PNG capture for Kitty auto-updates (still full PNG transfers).
+Kitty full-PNG auto-capture runs alongside input by default.
+--kitty-sync-refresh waits for capture before processing more input (full PNG only, no damage).
 --trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
 Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
@@ -38,6 +40,11 @@ Vim shortcuts are off by default. Pass --vim to enable the single-letter command
   j/k scroll, n select next link, b/f history, r reload, v redraw, q quit
   o enter a URL, i start typing in a focused field.
 Temporary profile; page changes refresh automatically (not a video compositor).";
+const POLL_REFRESH: &str = "poll-refresh";
+const CAPTURE_POLL: Duration = Duration::from_millis(5);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(25);
+const INPUT_PRIORITY_LIMIT: usize = 8;
+
 fn bad(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -429,6 +436,29 @@ impl Screen {
     fn update(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<Update> {
         let started = self.trace_frames.then(Instant::now);
         let f = engine.request(cmd)?;
+        let host = started.map(|t| t.elapsed());
+        if let Some(host) = host {
+            let op = match cmd.split_once(' ').map(|(op, _)| op) {
+                Some("defer-scroll") => Some("scroll"),
+                Some("form-text" | "form-key") => Some("edit"),
+                _ => None,
+            };
+            if let Some(op) = op {
+                eprintln!(
+                    "browser-input op={op} host_ms={:.3}",
+                    host.as_secs_f64() * 1000.0
+                );
+            }
+        }
+        self.update_frame(g, &f, cmd, host)
+    }
+    fn update_frame(
+        &mut self,
+        g: Geometry,
+        f: &Frame,
+        cmd: &str,
+        host: Option<Duration>,
+    ) -> io::Result<Update> {
         // Edits and deferred scrolls reply before the next refresh. Empty
         // frames on this path are intentional and don't replace the page.
         let painted = !f.image.is_empty();
@@ -438,7 +468,7 @@ impl Screen {
                 REFRESH_SCROLL => "scroll",
                 _ => "edit",
             };
-            self.draw_measured(g, &f, op, started.map(|t| t.elapsed()))?;
+            self.draw_measured(g, f, op, host)?;
             // A refresh may restore a full image after show() cleared it on a
             // host error. Future patches must use that newly painted base.
             self.has_image = true;
@@ -564,7 +594,7 @@ struct BrowseOptions {
 impl BrowseOptions {
     fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Option<Self>> {
         let (mut vim, mut url, mut graphics) = (false, None, None);
-        let (mut kitty_capture, mut trace_frames) = (None, false);
+        let (mut kitty_capture, mut trace_frames, mut sync_refresh) = (None, false, false);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
@@ -579,6 +609,7 @@ impl BrowseOptions {
                         Capture::FastPng
                     });
                 }
+                "--kitty-sync-refresh" if !sync_refresh => sync_refresh = true,
                 "--trace-frames" if !trace_frames => trace_frames = true,
                 "--graphics" if graphics.is_none() => {
                     graphics = Some(match args.next().as_deref() {
@@ -592,10 +623,19 @@ impl BrowseOptions {
             }
         }
         let graphics = graphics.unwrap_or_default();
-        let capture = match graphics {
-            Graphics::Kitty => kitty_capture.unwrap_or(Capture::Png),
-            Graphics::Sixel if kitty_capture.is_none() => Capture::Rgb,
-            Graphics::Sixel => return Err(bad("Kitty capture options require Kitty graphics")),
+        let capture = match (graphics, kitty_capture, sync_refresh) {
+            (Graphics::Kitty, Some(Capture::Damage), false) => Capture::Damage,
+            (Graphics::Kitty, Some(Capture::Damage), true) => {
+                return Err(bad("--kitty-sync-refresh requires full PNG transfers"));
+            }
+            (Graphics::Kitty, capture, true) => capture.unwrap_or(Capture::Png),
+            (Graphics::Kitty, capture, false) => Capture::AsyncPng {
+                fast: capture == Some(Capture::FastPng),
+            },
+            (Graphics::Sixel, None, false) => Capture::Rgb,
+            (Graphics::Sixel, _, _) => {
+                return Err(bad("Kitty capture options require Kitty graphics"));
+            }
         };
         Ok(Some(Self {
             url: url.unwrap_or_else(|| HOME.into()),
@@ -634,6 +674,10 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     let mut pending = VecDeque::new();
     let mut pressed = None;
     let mut refresh = RefreshClock::new(options.graphics, Instant::now());
+    let async_refresh = matches!(options.capture, Capture::AsyncPng { .. });
+    let mut in_flight = None::<(Instant, &'static str)>;
+    let mut poll_at = refresh.next;
+    let mut input_turns = 0;
     loop {
         let viewport = out.viewport()?;
         if viewport.size != g.grid {
@@ -647,19 +691,69 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
             pressed = None;
             continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
-        let start = Instant::now();
-        if start >= refresh.next {
-            let painted = if screen.has_image {
-                let update = screen.update(g, &mut engine, refresh.poll_command(start))?;
-                keyboard.edit_reply(update.editing);
-                update.painted
+        let now = Instant::now();
+        let due_at = if in_flight.is_some() {
+            poll_at
+        } else {
+            refresh.next
+        };
+        if now >= due_at {
+            // Process ready input before asking the host to send image bytes.
+            // After a bounded number of turns, let the image catch up too.
+            if async_refresh
+                && input_turns < INPUT_PRIORITY_LIMIT
+                && (!pending.is_empty() || inp.has_event(0)?)
+            {
+                input_turns += 1;
             } else {
-                false
-            };
-            refresh.polled(start, Instant::now(), keyboard == State::Editing, painted);
+                input_turns = 0;
+                if async_refresh && (screen.has_image || in_flight.is_some()) {
+                    let (start, cmd, request) = if let Some((start, cmd)) = in_flight {
+                        if now.duration_since(start) >= CAPTURE_TIMEOUT {
+                            return Err(bad("WebView2 async capture timed out"));
+                        }
+                        (start, cmd, POLL_REFRESH)
+                    } else {
+                        let cmd = refresh.poll_command(now);
+                        (now, cmd, cmd)
+                    };
+                    let f = engine.request(request)?;
+                    if f.capture_pending {
+                        // This reply carries current edit state, not state at capture start.
+                        keyboard.edit_reply(f.edit_ready);
+                        in_flight = Some((start, cmd));
+                        poll_at = Instant::now() + CAPTURE_POLL;
+                    } else {
+                        in_flight = None;
+                        let host = screen.trace_frames.then(|| start.elapsed());
+                        let update = screen.update_frame(g, &f, cmd, host)?;
+                        keyboard.edit_reply(update.editing);
+                        refresh.polled(
+                            start,
+                            Instant::now(),
+                            keyboard == State::Editing,
+                            update.painted,
+                        );
+                    }
+                } else {
+                    let painted = if screen.has_image {
+                        let update = screen.update(g, &mut engine, refresh.poll_command(now))?;
+                        keyboard.edit_reply(update.editing);
+                        update.painted
+                    } else {
+                        false
+                    };
+                    refresh.polled(now, Instant::now(), keyboard == State::Editing, painted);
+                }
+            }
         }
         if pending.is_empty() {
-            let wait = refresh.next.saturating_duration_since(Instant::now());
+            let due_at = if in_flight.is_some() {
+                poll_at
+            } else {
+                refresh.next
+            };
+            let wait = due_at.saturating_duration_since(Instant::now());
             if !inp.has_event(wait.as_millis() as u32 + 1)? {
                 continue;
             }
@@ -821,15 +915,29 @@ mod tests {
     fn graphics_backend_is_explicit() {
         let parse = |args: &[&str]| BrowseOptions::parse(args.iter().map(|s| s.to_string()));
         for (args, graphics, capture) in [
-            (&[][..], Graphics::Kitty, Capture::Png),
-            (&["--graphics", "kitty"], Graphics::Kitty, Capture::Png),
+            (&[][..], Graphics::Kitty, Capture::AsyncPng { fast: false }),
+            (
+                &["--graphics", "kitty"],
+                Graphics::Kitty,
+                Capture::AsyncPng { fast: false },
+            ),
             (
                 &["--graphics", "sixel", "--vim", HOME],
                 Graphics::Sixel,
                 Capture::Rgb,
             ),
             (&["--kitty-damage"], Graphics::Kitty, Capture::Damage),
-            (&["--kitty-fast-capture"], Graphics::Kitty, Capture::FastPng),
+            (
+                &["--kitty-fast-capture"],
+                Graphics::Kitty,
+                Capture::AsyncPng { fast: true },
+            ),
+            (&["--kitty-sync-refresh"], Graphics::Kitty, Capture::Png),
+            (
+                &["--kitty-fast-capture", "--kitty-sync-refresh"],
+                Graphics::Kitty,
+                Capture::FastPng,
+            ),
         ] {
             let options = parse(args).unwrap().unwrap();
             assert_eq!(options.graphics, graphics);
@@ -846,6 +954,9 @@ mod tests {
             &["--kitty-fast-capture", "--graphics", "sixel"],
             &["--kitty-fast-capture", "--kitty-damage"],
             &["--kitty-fast-capture", "--kitty-fast-capture"],
+            &["--kitty-sync-refresh", "--kitty-sync-refresh"],
+            &["--kitty-sync-refresh", "--kitty-damage"],
+            &["--kitty-sync-refresh", "--graphics", "sixel"],
         ] {
             assert!(parse(args).is_err());
         }
