@@ -17,6 +17,8 @@ cargo test --locked --offline --all-targets
 
 プロパティテストは通常テストに含まれます。Mutation Testing、Kani、Miri、Fuzz の実行は任意です。[検証結果と再現コマンド](docs/rust-verification.md)を参照してください。
 
+Kitty の性能を変更したら、[エンコード・Rex 転送の前後比較](docs/kitty-benchmark.md) を参照してください。
+
 ## 不具合報告に添える情報
 
 - Windows とターミナルのバージョン、使用した描画方式（Kitty / Sixel）。

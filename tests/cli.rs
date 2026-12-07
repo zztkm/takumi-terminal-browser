@@ -60,6 +60,54 @@ fn version_and_self_update_usage_do_not_need_a_terminal() {
 }
 
 #[test]
+fn encode_bench_needs_no_terminal_and_emits_complete_samples() {
+    let r = run(&[
+        "bench",
+        "--encode-only",
+        "--pixels",
+        "32x32",
+        "--frames",
+        "3",
+    ]);
+    assert!(r.status.success());
+    assert!(r.stdout.is_empty());
+    let log = std::str::from_utf8(&r.stderr).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[0].starts_with("READY pixels=32x32 raw=4096 frames=3 "));
+    assert!(lines[0].contains("mode=encode"));
+    for (i, line) in lines[1..4].iter().enumerate() {
+        assert!(line.starts_with(&format!("frame={} chunks=2 wire=", i + 1)));
+        let (wire, time) = line
+            .split_once("wire=")
+            .unwrap()
+            .1
+            .split_once(" encode_ms=")
+            .unwrap();
+        assert!(wire.parse::<u32>().unwrap() > 5464); // Base64 plus APC framing.
+        assert!(time.parse::<f64>().unwrap().is_finite());
+    }
+    assert!(lines[4].starts_with("summary n=3 encode_p50_ms="));
+}
+
+#[test]
+fn encode_bench_rejects_live_experiment_options() {
+    for options in [
+        &["--repair-resize"][..],
+        &["--expect-keys", "ab"],
+        &["--interval-ms", "1"],
+        &["--batch-apcs", "4"],
+    ] {
+        let mut args = vec!["bench", "--encode-only", "--frames", "1"];
+        args.extend_from_slice(options);
+        let r = run(&args);
+        assert_eq!(r.status.code(), Some(1));
+        assert!(r.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&r.stderr).contains("does not support live bench options"));
+    }
+}
+
+#[test]
 fn stdout_is_wire_only_even_under_trace() {
     let r = run(&["chunked", "--trace", "--cells", "14x3"]);
     assert!(r.status.success());

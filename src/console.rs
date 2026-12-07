@@ -127,7 +127,12 @@ impl Port {
             origin: (s.window.left, s.window.top),
         })
     }
-    pub fn write(self, mut data: &[u8]) -> io::Result<()> {
+    pub fn write(self, data: &[u8]) -> io::Result<()> {
+        self.write_counted(data).map(|_| ())
+    }
+    /// Count actual WriteFile calls, including retries after a partial write.
+    pub fn write_counted(self, mut data: &[u8]) -> io::Result<usize> {
+        let mut calls = 0;
         while !data.is_empty() {
             let mut n = 0;
             let len = data.len().min(u32::MAX as usize) as u32;
@@ -139,9 +144,10 @@ impl Port {
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
+            calls += 1;
             data = &data[n as usize..];
         }
-        Ok(())
+        Ok(calls)
     }
     fn set(self, m: u32) -> io::Result<()> {
         // SAFETY: mode bits only, borrowed handle.

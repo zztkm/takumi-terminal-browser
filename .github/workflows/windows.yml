@@ -25,6 +25,9 @@ jobs:
           rustup default stable-x86_64-pc-windows-msvc
       - name: Test release tag classification
         run: ./tests/release-tag.ps1
+      - name: Test Kitty benchmark aggregation
+        shell: powershell
+        run: ./tests/kitty-bench.ps1
       - name: Validate release tag
         id: release-tag
         if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted

@@ -1,4 +1,5 @@
 //! Page-sized, one-frame-in-flight experiment. No browser and no renderer timing claims.
+mod batch;
 pub(crate) mod compare;
 pub(crate) mod scroll;
 use crate::{
@@ -9,7 +10,9 @@ use crate::{
     invalid, pair,
     size::{Pair, Sizes},
 };
+use batch::{ApcBatch, MAX_APCS};
 use std::{
+    hint::black_box,
     io::{self, IsTerminal},
     num::NonZeroU32 as Id,
     time::{Duration, Instant},
@@ -19,7 +22,7 @@ use takumi_terminal_browser::{
     response::{Parser, Reply},
 };
 
-const HELP: &str = "ttb bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize]\nDedicated console only. Redirect stderr to a log. Alternates two cached RGBA pages.\nDefaults: 1280x720, 8 frames, no interval. Max 3840x2160 (8,294,400 pixels), 120 frames,\n3000 ms interval, 120 s run. Expected keys are unique lowercase ASCII in the order sent.\nExit 0 completed, 1 I/O/protocol/usage error, 2 key mismatch. ACK is not presentation.";
+const HELP: &str = "ttb bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize] [--batch-apcs N] [--encode-only]\nRedirect stderr to a log. Alternates two cached RGBA pages. Default mode needs a dedicated Rex pane.\n--encode-only measures APC encoding without a terminal; use --pixels and --frames only.\n--batch-apcs 1..16 sets the maximum complete APCs per write (default 1, live only).\nDefaults: 1280x720, 8 frames, no interval. Max 3840x2160 (8,294,400 pixels), 120 frames,\n3000 ms interval, 120 s run. Expected keys are unique lowercase ASCII in the order sent.\nExit 0 completed, 1 I/O/protocol/usage error, 2 key mismatch. ACK is not presentation.";
 const ACK_WAIT: Duration = Duration::from_secs(5);
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
@@ -29,6 +32,8 @@ struct Config {
     interval: Duration,
     keys: Vec<u8>,
     repair: bool,
+    encode_only: bool,
+    batch_apcs: usize,
 }
 impl Config {
     fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Self> {
@@ -38,11 +43,20 @@ impl Config {
             interval: Duration::ZERO,
             keys: Vec::new(),
             repair: false,
+            encode_only: false,
+            batch_apcs: 1,
         };
         while let Some(arg) = args.next() {
-            if arg == "--repair-resize" {
-                cfg.repair = true;
-                continue;
+            match arg.as_str() {
+                "--repair-resize" => {
+                    cfg.repair = true;
+                    continue;
+                }
+                "--encode-only" => {
+                    cfg.encode_only = true;
+                    continue;
+                }
+                _ => (),
             }
             let val = args
                 .next()
@@ -62,6 +76,7 @@ impl Config {
                 }
                 "--frames" => cfg.frames = integer(1, 120)?,
                 "--interval-ms" => cfg.interval = Duration::from_millis(integer(0, 3000)?.into()),
+                "--batch-apcs" => cfg.batch_apcs = integer(1, MAX_APCS as u32)? as usize,
                 "--expect-keys" => {
                     let bytes = val.into_bytes();
                     if bytes.is_empty()
@@ -80,7 +95,28 @@ impl Config {
                 _ => return Err(invalid("unknown bench option; see bench --help")),
             }
         }
+        if cfg.encode_only
+            && (cfg.repair
+                || !cfg.interval.is_zero()
+                || !cfg.keys.is_empty()
+                || cfg.batch_apcs != 1)
+        {
+            return Err(invalid("--encode-only does not support live bench options"));
+        }
         Ok(cfg)
+    }
+    fn log_ready(&self, raw: usize) {
+        eprintln!(
+            "READY pixels={}x{} raw={raw} frames={} interval_ms={} expected_keys={} mode={} repair_resize={} batch_apcs={}",
+            self.pixels.0,
+            self.pixels.1,
+            self.frames,
+            self.interval.as_millis(),
+            self.keys.len(),
+            if self.encode_only { "encode" } else { "rex" },
+            self.repair,
+            self.batch_apcs,
+        );
     }
 }
 
@@ -302,6 +338,7 @@ fn ack(s: &mut Stream, reader: &Reader, deadline: Instant) -> io::Result<Instant
 struct Timing {
     chunks: usize,
     bytes: usize,
+    write_calls: usize,
     write: Duration,
     send: Duration,
     ack: Duration,
@@ -321,6 +358,17 @@ fn transmit(
     reader: &Reader,
     stop: Instant,
 ) -> io::Result<Timing> {
+    transmit_batched(upload, 1, out, s, reader, stop)
+}
+
+fn transmit_batched(
+    upload: Upload<'_>,
+    batch_apcs: usize,
+    out: Port,
+    s: &mut Stream,
+    reader: &Reader,
+    stop: Instant,
+) -> io::Result<Timing> {
     s.target.1 = match &upload {
         Upload::Whole(_, p) => Some(p.id),
         Upload::Patch { .. } => None,
@@ -329,9 +377,18 @@ fn transmit(
     s.ack = None;
     let mut bytes = 0;
     let mut chunks = 0;
+    let mut write_calls = 0;
     let mut write = Duration::ZERO;
     let start = Instant::now();
     let mut written = start;
+    let mut batch = ApcBatch::new(batch_apcs, |data: &[u8]| {
+        let t = Instant::now();
+        let calls = out.write_counted(data)?;
+        written = Instant::now();
+        write += written - t;
+        write_calls += calls;
+        Ok(())
+    });
     let send_chunk = |apc: &str| {
         if chunks % 8 == 0 {
             s.poll(reader)?;
@@ -339,10 +396,7 @@ fn transmit(
                 return Err(io::Error::other("bench run deadline during write"));
             }
         }
-        let t = Instant::now();
-        out.write(apc.as_bytes())?;
-        written = Instant::now();
-        write += written - t;
+        batch.push(apc)?;
         bytes += apc.len();
         chunks += 1;
         Ok(())
@@ -353,6 +407,7 @@ fn transmit(
             graphics::patch_rgba(id, origin, size, rgba, Replies::Request, send_chunk)?
         }
     };
+    batch.finish()?;
     let send = written - start;
     let observed = ack(s, reader, stop.min(written + ACK_WAIT)).map_err(|e| {
         io::Error::other(format!(
@@ -364,6 +419,7 @@ fn transmit(
     Ok(Timing {
         chunks,
         bytes,
+        write_calls,
         write,
         send,
         ack: observed - start,
@@ -382,15 +438,7 @@ fn frames(
     let stop = run + RUN_LIMIT;
     let mut sends = Vec::new();
     let mut acks = Vec::new();
-    eprintln!(
-        "READY pixels={}x{} raw={} frames={} interval_ms={} expected_keys={}",
-        cfg.pixels.0,
-        cfg.pixels.1,
-        pages[0].len(),
-        cfg.frames,
-        cfg.interval.as_millis(),
-        s.keys.expected.len()
-    );
+    cfg.log_ready(pages[0].len());
     for n in 1..=cfg.frames {
         if Instant::now() >= stop {
             return Err(io::Error::other("bench run deadline"));
@@ -406,11 +454,13 @@ fn frames(
         let Timing {
             chunks: count,
             bytes,
+            write_calls,
             write: write_time,
             send,
             ack: ack_time,
-        } = transmit(
+        } = transmit_batched(
             Upload::Whole(Pixels::Rgba(cfg.pixels.0, cfg.pixels.1, data), p),
+            cfg.batch_apcs,
             out,
             s,
             reader,
@@ -440,7 +490,7 @@ fn frames(
         }
         let (before, after) = (pre.win, post.win);
         eprintln!(
-            "frame={n} chunks={count} wire={bytes} write_ms={:.3} send_ms={:.3} ack_ms={:.3} grid={cols}x{rows} cell={cw}x{ch} area={aw}x{ah} before={}x{} after={}x{} post_grid={}x{} post_cell={}x{} post_area={}x{} coherent={coherent} processed_send_keys={} t_ms={:.3}",
+            "frame={n} chunks={count} wire={bytes} write_ms={:.3} send_ms={:.3} ack_ms={:.3} grid={cols}x{rows} cell={cw}x{ch} area={aw}x{ah} before={}x{} after={}x{} post_grid={}x{} post_cell={}x{} post_area={}x{} coherent={coherent} processed_send_keys={} t_ms={:.3} write_calls={write_calls}",
             ms(write_time),
             ms(send),
             ms(ack_time),
@@ -476,6 +526,52 @@ fn frames(
     Ok(())
 }
 
+// Use the same pixel sequence as the live benchmark. The sink makes the APC
+// bytes observable to the optimizer without copying them or doing any I/O.
+fn encode_frames(cfg: &Config) -> io::Result<()> {
+    let (w, h) = cfg.pixels;
+    let pages = [page(cfg.pixels, false), page(cfg.pixels, true)];
+    let id = Id::new(1_234_567_890).unwrap();
+    let mut samples = Vec::with_capacity(cfg.frames as usize);
+    for n in 1..=cfg.frames {
+        let place = Placement {
+            id: Id::new(n).unwrap(),
+            columns: Id::new(80).unwrap(),
+            rows: Id::new(24).unwrap(),
+        };
+        let data = &pages[((n - 1) % 2) as usize];
+        let mut bytes = 0;
+        let start = Instant::now();
+        let chunks = graphics::transfer(
+            Pixels::Rgba(w, h, data),
+            id,
+            Some(place),
+            Replies::Request,
+            |apc| {
+                bytes += black_box(apc).len();
+                Ok(())
+            },
+        )?;
+        samples.push((start.elapsed(), chunks, bytes));
+    }
+    cfg.log_ready(pages[0].len());
+    for (i, &(elapsed, chunks, bytes)) in samples.iter().enumerate() {
+        eprintln!(
+            "frame={} chunks={chunks} wire={bytes} encode_ms={:.3}",
+            i + 1,
+            ms(elapsed)
+        );
+    }
+    let elapsed: Vec<_> = samples.iter().map(|s| s.0).collect();
+    eprintln!(
+        "summary n={} encode_p50_ms={:.3} encode_p95_ms={:.3}",
+        samples.len(),
+        percentile(&elapsed, 50),
+        percentile(&elapsed, 95),
+    );
+    Ok(())
+}
+
 pub fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
     let mut args = args.by_ref().peekable();
     if args.peek().is_some_and(|a| a == "--help") {
@@ -483,6 +579,10 @@ pub fn cli(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
         return Ok(0);
     }
     let cfg = Config::parse(args)?;
+    if cfg.encode_only {
+        encode_frames(&cfg)?;
+        return Ok(0);
+    }
     let out = Port::stdout()?;
     out.mode()?;
     if io::stderr().is_terminal() {
@@ -574,6 +674,8 @@ mod tests {
     fn bounds_and_quantiles() {
         for (a, b) in [
             ("--frames", "0"),
+            ("--batch-apcs", "0"),
+            ("--batch-apcs", "17"),
             ("--pixels", "3840x2161"),
             ("--expect-keys", "aba"),
             ("--expect-keys", "a\n"),

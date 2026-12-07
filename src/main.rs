@@ -31,7 +31,7 @@ ttb self update [--check] (GitHub Releases)
 ttb browse [--graphics kitty|sixel] [--vim] [https://URL] (interactive WebView2 prototype; see browse --help)
 ttb scroll cached|refill|ring (30 Hz visual experiment; see scroll --help)
 ttb compare --mode full|dirty|auto --case blink|input|scroll|idle|mixed (see compare --help)
-ttb bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize] (see bench --help)
+ttb bench [--pixels WxH] [--frames N] [--interval-ms N] [--expect-keys abc...] [--repair-resize] [--batch-apcs N] [--encode-only] (see bench --help)
 ttb info | console | query | size | rgb | rgba | png | chunked | placement | update | delete | demo
 ttb sixel         fixed 80x48 visual probe, no acknowledgement
   --trace                 escaped wire diagnostics to stderr (payload previews)

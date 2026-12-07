@@ -119,7 +119,7 @@ target\release\ttb.exe browse --trace-frames --kitty-damage 2>target\browser-dam
 .\scripts\Measure-RexBrowserForm.ps1 -RexPid <専用GUIのPID> -X 442 -Y 609 -Pairs 10
 ```
 
-標準出力は各入力の計測値 (ms) の JSON。ブラウザの `--trace-frames` は実際に送った自動更新の種類・バイト数・処理時間を stderr に出し、入力内容や URL は出力しません。
+標準出力は各入力の計測値 (ms) の JSON。ブラウザの `--trace-frames` は実際に送ったフレームの種類・バイト数・処理時間・`WriteFile` 回数を stderr に出し、入力内容や URL は出力しません。自動更新だけを集計する場合は `op=refresh`、ホイール・上下スクロールなら `op=scroll` を選びます。[転送単体の比較手順](kitty-benchmark.md) も参照してください。
 
 ### 連続する局所更新の表示 FPS
 

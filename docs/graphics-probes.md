@@ -53,6 +53,8 @@ $k = ".\target\release\ttb.exe"
 
 ## ページサイズでの負荷・リサイズ試験
 
+最適化前後を比較するには [Kitty Graphics の性能ベンチマーク](kitty-benchmark.md) を参照してください。端末なしのエンコード計測と Rex への転送計測を分け、p50/p95 を集計できます。
+
 専用 Rex ペインで、例: `& $k bench --pixels 1920x1080 --frames 20 2> .\target\page.log`。全転送の write / send / ACK 時間を別々に出し、`--expect-keys` で更新中の既知キー列を照合できます。`--repair-resize` は転送前後の寸法が変わったときに画素を再送せず配置し直します。オプションは `bench --help`。
 
 [実測と追試手順](page-benchmark.md) に解像度別の p50/p95、キーの負対照、GUI のピクセル観測、実 DPI 遷移の未検証条件をまとめました。

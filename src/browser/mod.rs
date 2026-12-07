@@ -259,6 +259,13 @@ struct Update {
     painted: bool,
 }
 
+#[derive(Default)]
+struct TransferStats {
+    bytes: usize,
+    chunks: usize,
+    write_calls: usize,
+}
+
 struct Screen {
     out: Port,
     graphics: Graphics,
@@ -355,16 +362,17 @@ impl Screen {
             .as_bytes(),
         )
     }
-    // Count graphics bytes (APCs/DCS, not cursor moves or independent placement).
-    fn draw(&self, g: Geometry, f: &Frame) -> io::Result<usize> {
+    // Count only the image payload commands, not cursor moves or independent placement.
+    fn draw(&self, g: Geometry, f: &Frame) -> io::Result<TransferStats> {
         let (w, h) = g.capture_size(self.graphics);
         if f.size != Some((w, h)) {
             return Err(bad("WebView2 capture size != measured content viewport"));
         }
-        let mut bytes = 0;
-        let mut send = |apc: &str| {
-            self.out.write(apc.as_bytes())?;
-            bytes += apc.len();
+        let mut stats = TransferStats::default();
+        let mut send = |command: &str| {
+            stats.write_calls += self.out.write_counted(command.as_bytes())?;
+            stats.chunks += 1;
+            stats.bytes += command.len();
             Ok(())
         };
         if let Some(patch) = &f.patch {
@@ -397,32 +405,47 @@ impl Screen {
                 self.put_above_line(g)?; // Keep the draft/notice visible; never edit its text.
             }
         }
-        Ok(bytes)
+        Ok(stats)
+    }
+    fn draw_measured(
+        &self,
+        g: Geometry,
+        f: &Frame,
+        op: &str,
+        host: Option<Duration>,
+    ) -> io::Result<()> {
+        let start = host.map(|_| Instant::now());
+        let stats = self.draw(g, f)?;
+        if let (Some(start), Some(host)) = (start, host) {
+            let send = start.elapsed();
+            let kind = match (self.graphics, &f.patch) {
+                (Graphics::Kitty, Some(_)) => "patch",
+                (Graphics::Kitty, None) => "png",
+                (Graphics::Sixel, _) => "sixel",
+            };
+            eprintln!(
+                "browser-frame kind={kind} bytes={} host_ms={:.3} send_ms={:.3} op={op} chunks={} write_calls={}",
+                stats.bytes,
+                host.as_secs_f64() * 1000.0,
+                send.as_secs_f64() * 1000.0,
+                stats.chunks,
+                stats.write_calls,
+            );
+        }
+        Ok(())
     }
     fn update(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<Update> {
-        let started = Instant::now();
+        let started = self.trace_frames.then(Instant::now);
         let f = engine.request(cmd)?;
         // Edits acknowledge focus before the next refresh. Empty frames on this
         // path are intentional and don't replace the current page.
         let painted = !f.image.is_empty();
         if painted {
-            let sending = Instant::now();
-            let bytes = self.draw(g, &f)?;
+            let op = if cmd == "refresh" { "refresh" } else { "edit" };
+            self.draw_measured(g, &f, op, started.map(|t| t.elapsed()))?;
             // A refresh may restore a full image after show() cleared it on a
             // host error. Future patches must use that newly painted base.
             self.has_image = true;
-            if self.trace_frames {
-                let kind = match (self.graphics, &f.patch) {
-                    (Graphics::Kitty, Some(_)) => "patch",
-                    (Graphics::Kitty, None) => "png",
-                    (Graphics::Sixel, _) => "sixel",
-                };
-                eprintln!(
-                    "browser-frame kind={kind} bytes={bytes} host_ms={:.3} send_ms={:.3}",
-                    (sending - started).as_secs_f64() * 1000.0,
-                    sending.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
         } else if f.notice && self.line_row.is_none() {
             self.line(g, &f.status)?;
         }
@@ -432,13 +455,23 @@ impl Screen {
         })
     }
     fn show(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
+        let started = self.trace_frames.then(Instant::now);
         let f = engine.request(cmd)?;
+        let host = started.map(|t| t.elapsed());
         if f.patch.is_some() {
             return Err(bad("WebView2 sent a patch in place of a full redraw"));
         }
         self.erase_line()?;
         if !f.image.is_empty() {
-            self.draw(g, &f)?;
+            // Log categories only: commands may contain a private URL.
+            let op = if cmd.starts_with("wheel ") || matches!(cmd, "up" | "down") {
+                "scroll"
+            } else if cmd.starts_with("resize ") {
+                "resize"
+            } else {
+                "redraw"
+            };
+            self.draw_measured(g, &f, op, host)?;
         } else {
             // The engine may already have navigated. Do not leave a stale page
             // on screen under an error status.
