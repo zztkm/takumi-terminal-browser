@@ -339,6 +339,7 @@ mod tests {
           <input style="top:43%" type="password">
           <button style="top:62%">Send</button>
         </form>
+        <button type="button" style="position:absolute;left:75%;top:30%;width:20%;height:12%" onmousedown="event.preventDefault()">Keep focus</button>
         <a href="focused.html" style="position:absolute;top:83%;left:10%;width:60%;height:10%">Other page</a>"#,
         )?;
         fs::write(
@@ -346,19 +347,24 @@ mod tests {
             r#"<!doctype html><input autofocus>"#,
         )?;
         let url = "https://rex-browser.invalid/click-edit.html";
-        e.request(&format!("open {url}"))?;
+        let initial = e.request(&format!("open {url}"))?;
         for cmd in [
-            "click-edit 720 375", // blank
-            "click-edit 200 145", // readonly
-            "click-edit 200 240", // password
-            "click 200 50",       // Vim click focuses only
+            "click-focus 720 375", // blank
+            "click-focus 200 145", // readonly
+            "click-focus 200 240", // password
+            "click 200 50",        // Vim click focuses only
         ] {
             let f = e.request(cmd)?;
             assert_eq!(f.status, url, "{cmd}");
             assert!(!f.edit_ready && !f.notice, "{cmd}");
+            assert_eq!(f.size, Some((800, 500)), "{cmd} needs a regular redraw");
         }
-        let focused = e.request("click-edit 200 50")?;
+        let focused = e.request("click-focus 200 50")?;
         assert!(focused.edit_ready && !focused.notice);
+        assert!(
+            focused.image.is_empty(),
+            "focus should not wait for a snapshot"
+        );
         for cmd in [
             "form-text KGP qX",
             "form-key 8 1 0", // Backspace removes X
@@ -373,7 +379,14 @@ mod tests {
         let updated = e.request("refresh")?;
         assert!(updated.edit_ready && !updated.notice);
         assert_eq!(updated.size, Some((800, 500)));
-        assert_ne!(updated.image, focused.image);
+        assert_ne!(updated.image, initial.image);
+        let kept = e.request("click-focus 650 170")?;
+        assert!(kept.edit_ready && !kept.notice);
+        assert_eq!(
+            kept.size,
+            Some((800, 500)),
+            "a button keeping the field focused is not a fast focus click"
+        );
         let f = e.request("form-key 13 1 0")?; // Native Enter submits the single-line form.
         assert!(!f.edit_ready && !f.notice);
         assert_eq!(
@@ -382,9 +395,10 @@ mod tests {
         );
 
         assert_eq!(e.request("back")?.status, url);
-        let f = e.request("click-edit 200 435")?;
+        let f = e.request("click-focus 200 435")?;
         assert_eq!(f.status, "https://rex-browser.invalid/focused.html");
         assert!(!f.edit_ready && !f.notice);
+        assert_eq!(f.size, Some((800, 500)));
         // The destination's field is editable, but only on explicit request here.
         assert!(e.request("begin-text")?.edit_ready);
 
@@ -400,6 +414,69 @@ mod tests {
             e.request("click-edit 200 330")?.status,
             "https://rex-browser.invalid/reader.html?note=kept"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_deferred_focus_expires_on_late_navigation() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (800, 500), Capture::Png)?;
+        let home = e._dir.0.join("home");
+        let signal = home.join("focus-signal.txt");
+        fs::write(&signal, "wait")?;
+        fs::write(
+            home.join("focus-late.html"),
+            r#"<!doctype html><input style="position:absolute;top:5%;left:10%;width:60%;background:white" onclick="check()">
+        <style>input:focus{outline:10px solid red}</style>
+        <script>async function check(){
+            if(await (await fetch('focus-signal.txt',{cache:'no-store'})).text()==='go')location.href='focus-next.html';
+            else setTimeout(check,25);
+        }</script>"#,
+        )?;
+        fs::write(
+            home.join("focus-next.html"),
+            r#"<!doctype html><body style="background:#4488bb"><form action="reader.html">
+            <input autofocus name="note" value="kept"><button style="position:absolute;top:50%;left:10%;width:60%">Send</button></form>"#,
+        )?;
+        let initial = e.request("open https://rex-browser.invalid/focus-late.html")?;
+        let f = e.request("click-focus 200 30")?;
+        assert!(f.edit_ready && !f.notice && f.image.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let snapshot = e.request("refresh")?;
+            assert!(snapshot.edit_ready && !snapshot.notice);
+            if !snapshot.image.is_empty() && snapshot.image != initial.image {
+                assert_eq!(snapshot.size, Some((800, 500)));
+                break; // A click alone schedules an image, even with no typed character.
+            }
+            assert!(Instant::now() < deadline, "focused page wasn't captured");
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Release the navigation only after the host has already confirmed focus.
+        fs::write(signal, "go")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let f = e.request("refresh")?;
+            assert!(!f.notice, "{}", f.status);
+            if f.status == "https://rex-browser.invalid/focus-next.html" && !f.image.is_empty() {
+                assert!(
+                    !f.edit_ready,
+                    "destination autofocus must not inherit edit mode"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "late navigation didn't redraw");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let stale = e.request("form-text not forwarded")?;
+        assert!(stale.notice && !stale.edit_ready && stale.image.is_empty());
+        let submitted = e.request("click-focus 200 260")?;
+        assert_eq!(
+            submitted.status,
+            "https://rex-browser.invalid/reader.html?note=kept"
+        );
+        assert!(!submitted.notice && !submitted.edit_ready);
         Ok(())
     }
 

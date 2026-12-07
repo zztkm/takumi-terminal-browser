@@ -482,24 +482,68 @@ impl Screen {
         }
         Ok(())
     }
+    fn click(
+        &mut self,
+        g: Geometry,
+        engine: &mut Engine,
+        (x, y): Pair,
+        edit: bool,
+        refresh: &mut RefreshClock,
+    ) -> io::Result<bool> {
+        let defer = edit && self.graphics == Graphics::Kitty;
+        let cmd = if defer {
+            "click-focus"
+        } else if edit {
+            "click-edit"
+        } else {
+            "click"
+        };
+        let started = self.trace_frames.then(Instant::now);
+        let f = engine.request(&format!("{cmd} {x} {y}"))?;
+        let host = started.map(|t| t.elapsed());
+        if defer && f.edit_ready && !f.notice && f.image.is_empty() {
+            // The host confirmed focus without capturing; leave the page in place.
+            self.dismiss(g)?;
+            refresh.focused(Instant::now());
+            if let Some(host) = host {
+                eprintln!(
+                    "browser-input op=click-focus host_ms={:.3}",
+                    host.as_secs_f64() * 1000.0,
+                );
+            }
+            return Ok(true);
+        }
+        let editing = self.show_frame(g, &f, "redraw", host)?;
+        refresh.redrawn(Instant::now(), editing);
+        Ok(editing)
+    }
     fn show(&mut self, g: Geometry, engine: &mut Engine, cmd: &str) -> io::Result<bool> {
         let started = self.trace_frames.then(Instant::now);
         let f = engine.request(cmd)?;
         let host = started.map(|t| t.elapsed());
+        // Log categories only: commands may contain a private URL.
+        let op = if cmd.starts_with("wheel ") || matches!(cmd, "up" | "down") {
+            "scroll"
+        } else if cmd.starts_with("resize ") {
+            "resize"
+        } else {
+            "redraw"
+        };
+        self.show_frame(g, &f, op, host)
+    }
+    fn show_frame(
+        &mut self,
+        g: Geometry,
+        f: &Frame,
+        op: &str,
+        host: Option<Duration>,
+    ) -> io::Result<bool> {
         if f.patch.is_some() {
             return Err(bad("WebView2 sent a patch in place of a full redraw"));
         }
         self.erase_line()?;
         if !f.image.is_empty() {
-            // Log categories only: commands may contain a private URL.
-            let op = if cmd.starts_with("wheel ") || matches!(cmd, "up" | "down") {
-                "scroll"
-            } else if cmd.starts_with("resize ") {
-                "resize"
-            } else {
-                "redraw"
-            };
-            self.draw_measured(g, &f, op, host)?;
+            self.draw_measured(g, f, op, host)?;
         } else {
             // The engine may already have navigated. Do not leave a stale page
             // on screen under an error status.
@@ -636,14 +680,9 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 } else {
                     None
                 };
-                if let Some((x, y)) = click_point(&mut pressed, down, hit) {
-                    let cmd = if options.vim && keyboard != State::Editing {
-                        "click"
-                    } else {
-                        "click-edit"
-                    };
-                    keyboard.edit_reply(screen.show(g, &mut engine, &format!("{cmd} {x} {y}"))?);
-                    refresh.redrawn(Instant::now(), keyboard == State::Editing);
+                if let Some(point) = click_point(&mut pressed, down, hit) {
+                    let edit = !options.vim || keyboard == State::Editing;
+                    keyboard.edit_reply(screen.click(g, &mut engine, point, edit, &mut refresh)?);
                 }
                 continue;
             }

@@ -41,6 +41,13 @@ impl RefreshClock {
         self.next = self.next.min(now + wait);
     }
 
+    pub fn focused(&mut self, now: Instant) {
+        debug_assert!(self.graphics == Graphics::Kitty);
+        // Unlike subsequent edits, a click lets the first keys run before an
+        // already scheduled capture can block the input loop again.
+        self.next = now + KITTY_INPUT_BURST;
+    }
+
     pub fn scrolled(&mut self, now: Instant) {
         if self.graphics != Graphics::Kitty {
             return;
@@ -144,6 +151,19 @@ mod tests {
         assert_eq!(c.next, t + ms(420));
         c.polled(c.next, c.next, false, false);
         assert_eq!(c.next, t + ms(520));
+    }
+
+    #[test]
+    fn kitty_focus_allows_the_first_edit_before_an_earlier_poll() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.scrolled(t);
+        assert_eq!(c.next, t + ms(16));
+        c.focused(t + ms(12));
+        assert_eq!(c.next, t + ms(28));
+        c.edited(t + ms(13));
+        assert_eq!(c.next, t + ms(28)); // Typing doesn't postpone the focus sample.
+        assert_eq!(c.poll_command(c.next), REFRESH_SCROLL);
     }
 
     #[test]
