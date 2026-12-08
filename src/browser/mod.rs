@@ -42,9 +42,14 @@ Vim shortcuts are off by default. Pass --vim to enable the single-letter command
   o enter a URL, i start typing in a focused field.
 Temporary profile; page changes refresh automatically (not a video compositor).";
 const POLL_REFRESH: &str = "poll-refresh";
+const DEFER_NAV: &str = "defer-nav ";
 const CAPTURE_POLL: Duration = Duration::from_millis(5);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(25);
 const INPUT_PRIORITY_LIMIT: usize = 8;
+
+fn is_navigation(cmd: &str) -> bool {
+    matches!(cmd, "back" | "forward" | "reload" | "follow") || cmd.starts_with("open ")
+}
 
 fn bad(s: &str) -> io::Error {
     io::Error::other(s)
@@ -439,9 +444,11 @@ impl Screen {
         let f = engine.request(cmd)?;
         let host = started.map(|t| t.elapsed());
         if let Some(host) = host {
-            let op = match cmd.split_once(' ').map(|(op, _)| op) {
-                Some("defer-scroll") => Some("scroll"),
-                Some("form-text" | "form-key") => Some("edit"),
+            let op = match cmd.split_once(' ') {
+                Some(("defer-nav", action)) if action.starts_with("click") => Some("click"),
+                Some(("defer-nav", _)) => Some("navigate"),
+                Some(("defer-scroll", _)) => Some("scroll"),
+                Some(("form-text" | "form-key", _)) => Some("edit"),
                 _ => None,
             };
             if let Some(op) = op {
@@ -505,6 +512,18 @@ impl Screen {
         }
         Ok(())
     }
+    fn navigate(
+        &mut self,
+        g: Geometry,
+        engine: &mut Engine,
+        cmd: &str,
+        refresh: &mut RefreshClock,
+    ) -> io::Result<bool> {
+        self.dismiss(g)?;
+        let reply = self.update(g, engine, &format!("{DEFER_NAV}{cmd}"))?;
+        refresh.navigated(Instant::now());
+        Ok(reply.editing)
+    }
     fn click(
         &mut self,
         g: Geometry,
@@ -512,7 +531,12 @@ impl Screen {
         (x, y): Pair,
         edit: bool,
         refresh: &mut RefreshClock,
+        async_refresh: bool,
     ) -> io::Result<bool> {
+        if async_refresh {
+            let cmd = if edit { "click-edit" } else { "click" };
+            return self.navigate(g, engine, &format!("{cmd} {x} {y}"), refresh);
+        }
         let defer = edit && self.graphics == Graphics::Kitty;
         let cmd = if defer {
             "click-focus"
@@ -698,7 +722,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 input_turns += 1;
             } else {
                 input_turns = 0;
-                if async_refresh && (screen.has_image || in_flight.is_some()) {
+                if async_refresh {
                     let (start, cmd, request) = if let Some((start, cmd)) = in_flight {
                         if now.duration_since(start) >= CAPTURE_TIMEOUT {
                             return Err(bad("WebView2 async capture timed out"));
@@ -767,7 +791,14 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 };
                 if let Some(point) = click_point(&mut pressed, down, hit) {
                     let edit = !options.vim || keyboard == State::Editing;
-                    keyboard.edit_reply(screen.click(g, &mut engine, point, edit, &mut refresh)?);
+                    keyboard.edit_reply(screen.click(
+                        g,
+                        &mut engine,
+                        point,
+                        edit,
+                        &mut refresh,
+                        async_refresh,
+                    )?);
                 }
                 continue;
             }
@@ -821,7 +852,11 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
             } => {
                 let cmd = format!("form-key {code} {repeat} {}", u8::from(shift));
                 keyboard.edit_reply(screen.update(g, &mut engine, &cmd)?.editing);
-                refresh.edited(Instant::now());
+                if async_refresh && code == 13 {
+                    refresh.navigated(Instant::now());
+                } else {
+                    refresh.edited(Instant::now());
+                }
                 continue;
             }
             Effect::Focus(shift) => match (options.vim, shift) {
@@ -854,8 +889,12 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 "paint".into()
             }
         };
-        keyboard.edit_reply(screen.show(g, &mut engine, &cmd)?);
-        refresh.redrawn(Instant::now(), keyboard == State::Editing);
+        if async_refresh && is_navigation(&cmd) {
+            keyboard.edit_reply(screen.navigate(g, &mut engine, &cmd, &mut refresh)?);
+        } else {
+            keyboard.edit_reply(screen.show(g, &mut engine, &cmd)?);
+            refresh.redrawn(Instant::now(), keyboard == State::Editing);
+        }
     }
     Ok(0)
 }

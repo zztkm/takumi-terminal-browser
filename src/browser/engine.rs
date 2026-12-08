@@ -344,6 +344,19 @@ mod tests {
         }
     }
 
+    fn refresh_until(e: &mut Engine, url: &str) -> io::Result<Frame> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let f = refresh_frame(e, super::super::REFRESH)?;
+            assert!(!f.notice, "{}", f.status);
+            if f.status == url && !f.image.is_empty() {
+                return Ok(f);
+            }
+            assert!(Instant::now() < end, "no new pixels at {url}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
     fn webview2_async_png_input_and_invalidation() -> io::Result<()> {
@@ -359,7 +372,7 @@ mod tests {
             )?;
             let initial = e.request(&format!("open {url}"))?;
             assert_eq!(initial.size, Some((800, 500)));
-            let focus = e.request("click-focus 120 10")?;
+            let focus = e.request("defer-nav click-edit 120 10")?;
             assert!(focus.edit_ready && !focus.notice && focus.image.is_empty());
             assert!(e.request("refresh-scroll")?.capture_pending);
             // Submit inputs without pulling the pending image. Only a poll may
@@ -389,18 +402,14 @@ mod tests {
             }
             assert!(e.request("refresh-scroll")?.capture_pending);
             let submit = e.request("form-key 13 1 0")?;
-            assert!(!submit.notice && !submit.edit_ready && submit.image.is_empty());
-            assert_eq!(
-                submit.status,
-                "https://rex-browser.invalid/reader.html?note=alphabravo"
-            );
-            // Enter navigates without taking a synchronous snapshot. The old
-            // capture must be discarded and the destination must get a refresh.
+            assert!(!submit.notice && submit.image.is_empty());
             let discarded = poll_until_ready(&mut e)?;
-            assert!(!discarded.notice && !discarded.edit_ready && discarded.image.is_empty());
-            assert!(e.request("refresh")?.capture_pending);
-            let page = poll_until_ready(&mut e)?;
-            assert_eq!(page.status, submit.status);
+            assert!(!discarded.notice && discarded.image.is_empty());
+            let page = refresh_until(
+                &mut e,
+                "https://rex-browser.invalid/reader.html?note=alphabravo",
+            )?;
+            assert!(!page.edit_ready);
             assert_eq!(page.size, Some((800, 500)));
             assert!(e.request("refresh-scroll")?.capture_pending);
             let resized = e.request("resize 640x384")?;
@@ -551,10 +560,13 @@ mod tests {
             "a button keeping the field focused is not a fast focus click"
         );
         let f = e.request("form-key 13 1 0")?; // Native Enter submits the single-line form.
-        assert!(!f.edit_ready && !f.notice);
-        assert_eq!(
-            f.status,
-            "https://rex-browser.invalid/reader.html?note=KGP+q7"
+        assert!(!f.notice && f.image.is_empty());
+        assert!(
+            !refresh_until(
+                &mut e,
+                "https://rex-browser.invalid/reader.html?note=KGP+q7"
+            )?
+            .edit_ready
         );
 
         assert_eq!(e.request("back")?.status, url);
@@ -602,7 +614,7 @@ mod tests {
             <input autofocus name="note" value="kept"><button style="position:absolute;top:50%;left:10%;width:60%">Send</button></form>"#,
         )?;
         let initial = e.request("open https://rex-browser.invalid/focus-late.html")?;
-        let f = e.request("click-focus 200 30")?;
+        let f = e.request("defer-nav click-edit 200 30")?;
         assert!(f.edit_ready && !f.notice && f.image.is_empty());
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
@@ -634,12 +646,144 @@ mod tests {
         }
         let stale = e.request("form-text not forwarded")?;
         assert!(stale.notice && !stale.edit_ready && stale.image.is_empty());
-        let submitted = e.request("click-focus 200 260")?;
-        assert_eq!(
-            submitted.status,
-            "https://rex-browser.invalid/reader.html?note=kept"
+        let submitted = e.request("defer-nav click-edit 200 260")?;
+        assert!(!submitted.notice && submitted.image.is_empty());
+        assert!(
+            !refresh_until(&mut e, "https://rex-browser.invalid/reader.html?note=kept")?.edit_ready
         );
-        assert!(!submitted.notice && !submitted.edit_ready);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_deferred_same_document_navigation() -> io::Result<()> {
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
+        let home = e._dir.0.join("home");
+        let url = "https://rex-browser.invalid/soft.html";
+        fs::write(home.join("ready.txt"), "wait")?;
+        fs::write(
+            home.join("soft.html"),
+            r###"<!doctype html><style>
+        body{height:300vh;background:linear-gradient(#a20,#42c)}
+        a{position:fixed;top:0;width:45%;height:60px}a+a{left:50%}
+        #anchor{margin-top:150vh;color:white}
+        </style><a href="#anchor">Anchor</a><a href="soft-next.html" onclick="event.preventDefault();check()">Soft</a>
+        <div style="height:1px"></div><h1 id="anchor">Anchor</h1><script>
+        const render=()=>document.body.style.background=location.pathname.endsWith('soft-next.html')?'green':'';
+        window.onpopstate=render;
+        async function check(){
+          if(await (await fetch('ready.txt',{cache:'no-store'})).text()==='go'){
+            history.pushState(null,'','soft-next.html');render();
+          }else setTimeout(check,25);
+        }</script>"###,
+        )?;
+        let initial = e.request(&format!("open {url}"))?;
+        assert!(e.request("defer-nav back")?.notice);
+        let anchor = format!("{url}#anchor");
+        assert!(e.request("refresh-scroll")?.capture_pending);
+        let click = e.request("defer-nav click-edit 120 30")?;
+        assert!(!click.notice && !click.edit_ready && click.image.is_empty());
+        assert!(poll_until_ready(&mut e)?.image.is_empty());
+        let jumped = refresh_until(&mut e, &anchor)?;
+        assert_ne!(jumped.image, initial.image);
+        let click = e.request("defer-nav click 600 30")?;
+        assert!(!click.notice && click.image.is_empty());
+        // The target doesn't exist as a separate file. Only the delayed script can display it.
+        fs::write(home.join("ready.txt"), "go")?;
+        let soft = "https://rex-browser.invalid/soft-next.html";
+        let updated = refresh_until(&mut e, soft)?;
+        assert_ne!(updated.image, jumped.image);
+        for (cmd, url) in [
+            ("defer-nav back", anchor.as_str()),
+            ("defer-nav forward", soft),
+        ] {
+            let reply = e.request(cmd)?;
+            assert!(!reply.notice && reply.image.is_empty());
+            assert_eq!(refresh_until(&mut e, url)?.size, Some((800, 500)));
+        }
+
+        let path = home.join("address.html");
+        let address = "https://rex-browser.invalid/address.html";
+        fs::write(&path, "<!doctype html><body style='background:gold'>")?;
+        let opened = e.request(&format!("defer-nav open {address}"))?;
+        assert!(!opened.notice && opened.image.is_empty());
+        let gold = refresh_until(&mut e, address)?;
+        fs::write(
+            &path,
+            r##"<!doctype html><body style="background:purple;height:300vh"><a href="#section">Jump</a><h1 id="section" style="margin-top:150vh">Destination</h1>"##,
+        )?;
+        let reloaded = e.request("defer-nav reload")?;
+        assert!(!reloaded.notice && reloaded.image.is_empty());
+        assert_ne!(refresh_until(&mut e, address)?.image, gold.image);
+        e.request("next")?;
+        let follow = e.request("defer-nav follow")?;
+        assert!(!follow.notice && follow.image.is_empty());
+        assert_eq!(
+            refresh_until(&mut e, &format!("{address}#section"))?.size,
+            Some((800, 500))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_deferred_navigation_paints_before_load_completes() -> io::Result<()> {
+        use std::{io::BufRead, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let mut e = Engine::start_at(&host_exe(), (800, 500), PNG)?;
+        fs::write(
+            e._dir.0.join("home/slow-link.html"),
+            format!("<!doctype html><a style='display:block;height:60px' href='{url}'>Open</a>"),
+        )?;
+        let initial = e.request("open https://rex-browser.invalid/slow-link.html")?;
+        let server = thread::spawn(move || -> io::Result<_> {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                assert!(Instant::now() < deadline, "no request for the slow image");
+                let (mut socket, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                socket.set_nonblocking(false)?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader = io::BufReader::new(&socket);
+                let mut req = String::new();
+                if !matches!(reader.read_line(&mut req), Ok(n) if n != 0) {
+                    continue; // Chromium may open and abandon a speculative connection.
+                }
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    if reader.read_line(&mut header)? == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                if req.starts_with("GET /slow.svg ") {
+                    return Ok(socket);
+                }
+                let body = "<!doctype html><link rel=icon href='data:,'><body style='background:green'><h1>Destination</h1><img src='/slow.svg'>";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+        });
+        let click = e.request("defer-nav click 120 30")?;
+        assert!(!click.notice && click.image.is_empty());
+        let mut slow_image = server.join().expect("test HTTP server")?;
+        let frame = refresh_until(&mut e, &url)?;
+        assert_ne!(frame.image, initial.image);
+        // The load is still waiting on the open response at this point.
+        slow_image.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
         Ok(())
     }
 

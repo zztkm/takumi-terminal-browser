@@ -49,7 +49,8 @@ internal sealed class PageHost:Form {
     Task<Snapshot> pendingRefresh;
     ulong refreshNavigation;
     Size refreshSize;
-    bool discardRefresh;
+    bool discardRefresh, awaitingContent;
+    string navigationNotice;
     bool fastPng;
     const int MaxPng=40*1024*1024, MaxScreenshotJson=(MaxPng+2)/3*4+256;
     readonly JavaScriptSerializer screenshotJson=new JavaScriptSerializer(){MaxJsonLength=MaxScreenshotJson};
@@ -84,9 +85,29 @@ internal sealed class PageHost:Form {
         page.Settings.AreHostObjectsAllowed=false;page.Settings.IsWebMessageEnabled=false;
         page.Settings.AreDevToolsEnabled=false;page.Settings.AreDefaultContextMenusEnabled=false;
         page.Settings.AreDefaultScriptDialogsEnabled=false;page.IsMuted=true;
-        page.NavigationStarting+=(s,e)=>{navigation=e.NavigationId;editing=null;if(!Allowed(e.Uri))e.Cancel=true;};
-        // A page handler can navigate after a deferred focus reply has already left the host.
-        if(!rawRgb)page.NavigationCompleted+=(s,e)=>{if(e.NavigationId==navigation)dirty=true;};
+        page.NavigationStarting+=(s,e)=>{
+            navigation=e.NavigationId;editing=null;
+            if(!Allowed(e.Uri))e.Cancel=true;
+            if(asyncPng){
+                discardRefresh=true;awaitingContent=!e.Cancel;
+                navigationNotice=e.Cancel?"Navigation blocked":null;
+            }
+        };
+        if(asyncPng){
+            page.SourceChanged+=(s,e)=>{
+                // A hash or pushState change does not get a new navigation ID.
+                discardRefresh=true;dirty=true;
+            };
+            page.ContentLoading+=(s,e)=>{
+                if(e.NavigationId==navigation){awaitingContent=false;dirty=true;}
+            };
+        }
+        if(!rawRgb)page.NavigationCompleted+=(s,e)=>{
+            if(e.NavigationId!=navigation)return;
+            dirty=true;awaitingContent=false;
+            if(asyncPng && !e.IsSuccess && e.WebErrorStatus!=CoreWebView2WebErrorStatus.OperationCanceled)
+                navigationNotice="Navigation failed: "+e.WebErrorStatus;
+        };
         page.FrameNavigationStarting+=(s,e)=>{if(!Allowed(e.Uri)&&e.Uri!="about:blank"&&e.Uri!="about:srcdoc")e.Cancel=true;};
         page.LaunchingExternalUriScheme+=(s,e)=>{e.Cancel=true;};
         page.PermissionRequested+=(s,e)=>{e.State=CoreWebView2PermissionState.Deny;};
@@ -105,7 +126,10 @@ internal sealed class PageHost:Form {
         }catch(Exception e){Console.Error.WriteLine("WebView2 paint notifications unavailable ("+e.GetType().Name+"); sampling once per second");}
     }
     // Start observing before issuing the request. Redirects retain the same navigation ID.
-    Task Navigate(Action action){return ObserveNavigation(()=>{action();return Task.FromResult(0);},false);}
+    Task Navigate(Action action,bool deferred){
+        if(!deferred)return ObserveNavigation(()=>{action();return Task.FromResult(0);},false);
+        editing=null;action();return Task.FromResult(0);
+    }
     async Task<bool> ObserveNavigation(Func<Task> action,bool optional,Func<Task<bool>> tryFocus=null){
         var done=new TaskCompletionSource<bool>();ulong? id=null;
         EventHandler<CoreWebView2NavigationStartingEventArgs> start=(s,e)=>{if(!id.HasValue)id=e.NavigationId;};
@@ -122,7 +146,7 @@ internal sealed class PageHost:Form {
             return false;
         }finally{page.NavigationStarting-=start;page.NavigationCompleted-=finish;}
     }
-    const string ClickEdit="click-edit ", ClickFocus="click-focus ", FormText="form-text ", FormKey="form-key ", DeferScroll="defer-scroll ";
+    const string ClickEdit="click-edit ", ClickFocus="click-focus ", FormText="form-text ", FormKey="form-key ", DeferScroll="defer-scroll ", DeferNav="defer-nav ";
     const string IsEditable="!!e&&!e.matches(':disabled')&&!e.readOnly&&(e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&['text','search','url','email','tel'].includes(e.type)))";
     const string Editable="(()=>{const e=document.activeElement;return "+IsEditable+"})()";
     bool EditActive {get{return editing==navigation;}}
@@ -173,8 +197,10 @@ internal sealed class PageHost:Form {
                 case 46:key="Delete";break;
                 default:throw new ArgumentException();
             }
-            if(vk==13)await ObserveNavigation(()=>DispatchKey(key,vk,shift==1),true);
-            else for(int i=0;i<count;i++){
+            if(vk==13){
+                if(asyncPng){discardRefresh=true;await DispatchKey(key,vk,shift==1);}
+                else await ObserveNavigation(()=>DispatchKey(key,vk,shift==1),true);
+            }else for(int i=0;i<count;i++){
                 await DispatchKey(key,vk,shift==1);
                 if(i+1<count && !await CheckTextFocus())break;
             }
@@ -198,10 +224,19 @@ internal sealed class PageHost:Form {
         if(!int.TryParse(parts[2],out dy)||dy < -3840||dy>3840)throw new ArgumentException();
         await DispatchMouse(new {type="mouseWheel",x=p.X,y=p.Y,deltaX=0,deltaY=dy});
     }
-    async Task<bool> PageClick(string args,bool editOnClick,bool fastFocus=false){
+    async Task DispatchClick(PointF p){
+        await DispatchMouse(new {type="mousePressed",x=p.X,y=p.Y,button="left",buttons=1,clickCount=1});
+        await DispatchMouse(new {type="mouseReleased",x=p.X,y=p.Y,button="left",buttons=0,clickCount=1});
+    }
+    async Task<bool> PageClick(string args,bool editOnClick,bool fastFocus=false,bool deferred=false){
         var p=PagePoint(args.Split(' '),2);
         editing=null;
         ulong before=navigation;
+        if(deferred){
+            await DispatchClick(p);
+            if(editOnClick && before==navigation && !awaitingContent)await BeginText();
+            return false;
+        }
         Func<Task<bool>> tryFocus=null;
         if(fastFocus){
             // Take the fast path only if the editable that got focus is the clicked element.
@@ -209,20 +244,17 @@ internal sealed class PageHost:Form {
             string point=new JavaScriptSerializer().Serialize(new[]{p.X,p.Y});
             tryFocus=()=>BeginText("(()=>{const e=document.activeElement;return document.elementFromPoint(..."+point+")===e&&"+IsEditable+"})()");
         }
-        bool focused=await ObserveNavigation(async ()=>{
-            await DispatchMouse(new {type="mousePressed",x=p.X,y=p.Y,button="left",buttons=1,clickCount=1});
-            await DispatchMouse(new {type="mouseReleased",x=p.X,y=p.Y,button="left",buttons=0,clickCount=1});
-        },true,tryFocus);
+        bool focused=await ObserveNavigation(()=>DispatchClick(p),true,tryFocus);
         // Don't start editing on a new page, even if it autofocuses a field.
         if(!focused && editOnClick && before==navigation)await BeginText();
         return focused && EditActive;
     }
-    async Task<string> Act(string cmd){
+    async Task<string> Act(string cmd,bool deferred=false){
         bool editOnClick=cmd.StartsWith(ClickEdit,StringComparison.Ordinal);
         if(cmd.StartsWith("open ",StringComparison.Ordinal)){
-            string uri=cmd.Substring(5);if(!Allowed(uri))throw new ArgumentException();await Navigate(()=>page.Navigate(uri));
+            string uri=cmd.Substring(5);if(!Allowed(uri))throw new ArgumentException();await Navigate(()=>page.Navigate(uri),deferred);
         } else if(editOnClick || cmd.StartsWith("click ",StringComparison.Ordinal)){
-            await PageClick(cmd.Substring(editOnClick?ClickEdit.Length:6),editOnClick);
+            await PageClick(cmd.Substring(editOnClick?ClickEdit.Length:6),editOnClick,deferred:deferred);
         } else if(cmd.StartsWith("wheel ",StringComparison.Ordinal)){
             await Wheel(cmd.Substring(6));
         } else if(cmd.StartsWith("resize ",StringComparison.Ordinal)){
@@ -230,9 +262,9 @@ internal sealed class PageHost:Form {
             if(parts.Length!=2||!int.TryParse(parts[0],out w)||!int.TryParse(parts[1],out h)||w<1||h<1||w>4096||h>4096||(long)w*h>8294400)throw new ArgumentException();
             ClientSize=new Size(w,h);controller.Bounds=new Rectangle(Point.Empty,ClientSize);
         } else switch(cmd){
-            case "back": if(!page.CanGoBack)return "No back history";await Navigate(page.GoBack);break;
-            case "forward": if(!page.CanGoForward)return "No forward history";await Navigate(page.GoForward);break;
-            case "reload":await Navigate(page.Reload);break;
+            case "back": if(!page.CanGoBack)return "No back history";await Navigate(page.GoBack,deferred);break;
+            case "forward": if(!page.CanGoForward)return "No forward history";await Navigate(page.GoForward,deferred);break;
+            case "reload":await Navigate(page.Reload,deferred);break;
             case "down":case "up":await page.ExecuteScriptAsync("window.scrollBy({top:"+(cmd=="down"?"1":"-1")+"*innerHeight*0.7,behavior:'instant'})");break;
             case "tab":case "shift-tab":case "tab-edit":case "shift-tab-edit":{
                 ulong before=navigation;editing=null;
@@ -253,9 +285,11 @@ internal sealed class PageHost:Form {
             case "follow":
                 string json=await page.ExecuteScriptAsync("(()=>{const e=document.activeElement;return e&&e.tagName==='A'?e.href.slice(0,4097):null})()");
                 string href=new JavaScriptSerializer().Deserialize<string>(json);
-                if(Allowed(href))await Navigate(()=>page.Navigate(href));
-                else if(await page.ExecuteScriptAsync("document.activeElement.matches('button:not(:disabled),input[type=submit]:not(:disabled),input[type=button]:not(:disabled)')")=="true")
-                    await ObserveNavigation(()=>page.ExecuteScriptAsync("document.activeElement.click()"),true);
+                if(Allowed(href))await Navigate(()=>page.Navigate(href),deferred);
+                else if(await page.ExecuteScriptAsync("document.activeElement.matches('button:not(:disabled),input[type=submit]:not(:disabled),input[type=button]:not(:disabled)')")=="true"){
+                    if(deferred)await page.ExecuteScriptAsync("document.activeElement.click()");
+                    else await ObserveNavigation(()=>page.ExecuteScriptAsync("document.activeElement.click()"),true);
+                }
                 else return "Select a link or button first";
                 break;
             case "paint":break;
@@ -418,17 +452,27 @@ internal sealed class PageHost:Form {
     async Task Loop(){
         try{
             await Initialize();
-            bool editPending=false;
+            bool inputPending=false;
             for(;;){
                 string cmd=await Task.Run(()=>Console.ReadLine()); // stdin is the private Rust pipe
                 if(cmd==null||cmd=="quit")break;
                 try {
                     if(asyncPng && cmd=="poll-refresh"){PollRefresh();continue;}
+                    if(asyncPng && cmd.StartsWith(DeferNav,StringComparison.Ordinal)){
+                        string action=cmd.Substring(DeferNav.Length);
+                        if(action!="back" && action!="forward" && action!="reload" && action!="follow"
+                            && !action.StartsWith("open ",StringComparison.Ordinal) && !action.StartsWith("click ",StringComparison.Ordinal)
+                            && !action.StartsWith(ClickEdit,StringComparison.Ordinal))throw new ArgumentException();
+                        discardRefresh=true;navigationNotice=null;
+                        string navNote=await Act(action,true);
+                        inputPending|=navNote==null;
+                        Send(navNote??"",Empty,EditActive,navNote!=null);continue;
+                    }
                     if(cmd.StartsWith(FormText,StringComparison.Ordinal)||cmd.StartsWith(FormKey,StringComparison.Ordinal)){
                         string editNote=await EditForm(cmd);
                         // Don't capture a full viewport for each keystroke. The
                         // next refresh coalesces paints from a burst of input.
-                        if(editNote==null)editPending=true;
+                        if(editNote==null)inputPending=true;
                         Send(editNote??page.Source,Empty,EditActive,editNote!=null);continue;
                     }
                     if(!rawRgb && cmd.StartsWith(DeferScroll,StringComparison.Ordinal)){
@@ -444,15 +488,20 @@ internal sealed class PageHost:Form {
                     if(refresh){
                         // During a scroll burst the Rust clock requests bounded samples even
                         // when compositor movement doesn't emit a LayerTree paint notification.
-                        bool due=scrollRefresh || editPending || (watching ? dirty : sinceCapture.ElapsedMilliseconds>=1000);
                         if(asyncPng && pendingRefresh!=null){Send("",Empty,EditActive,false,pending:true);continue;}
-                        if(!due){Send("",Empty,EditActive,false);continue;}
+                        if(navigationNotice!=null){
+                            Send(navigationNotice,Empty,EditActive,true);navigationNotice=null;continue;
+                        }
+                        bool due=scrollRefresh || inputPending || ((watching || asyncPng) && dirty)
+                            || (!watching && sinceCapture.ElapsedMilliseconds>=1000);
+                        // CapturePreview can still refer to the previous document before ContentLoading.
+                        if(awaitingContent || !due){Send("",Empty,EditActive,false);continue;}
                     }else{
                         discardRefresh=true;
                         if(!rawRgb && cmd.StartsWith(ClickFocus,StringComparison.Ordinal)){
                             if(await PageClick(cmd.Substring(ClickFocus.Length),true,true)){
                                 // Keep the existing page and let the next refresh capture focus and any typing.
-                                editPending=true;
+                                inputPending=true;
                                 Send("",Empty,true,false);continue;
                             }
                         }else{
@@ -465,7 +514,7 @@ internal sealed class PageHost:Form {
                         if(asyncPng)await DrainRefresh();
                     }
                     // Clear BEFORE awaiting: a paint received during capture must survive.
-                    dirty=false;editPending=false;sinceCapture.Restart();
+                    dirty=false;inputPending=false;sinceCapture.Restart();
                     if(asyncPng && refresh){StartRefresh();continue;}
                     ulong before=navigation;
                     Size size=controller.Bounds.Size;
@@ -477,7 +526,7 @@ internal sealed class PageHost:Form {
                         SendSnapshot(note??page.Source,png,size,refresh && before==navigation,note!=null);
                         lastDigest=digest;
                     }
-                }catch(Exception e){dirty=true;discardRefresh=true;editing=null;lastPixels=null;lastDigest=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
+                }catch(Exception e){dirty=true;discardRefresh=true;navigationNotice=null;editing=null;lastPixels=null;lastDigest=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
             }
             Result=0;
         }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}

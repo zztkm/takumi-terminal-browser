@@ -48,6 +48,13 @@ impl RefreshClock {
         self.next = now + KITTY_INPUT_BURST;
     }
 
+    pub fn navigated(&mut self, now: Instant) {
+        debug_assert_eq!(self.graphics, Graphics::Kitty);
+        self.next = self.next.min(now + KITTY_INPUT_BURST);
+        self.active_until = now + KITTY_GRACE;
+        self.scroll_until = None;
+    }
+
     pub fn scrolled(&mut self, now: Instant) {
         if self.graphics != Graphics::Kitty {
             return;
@@ -182,6 +189,20 @@ mod tests {
         assert_eq!(c.poll_command(c.next), REFRESH_SCROLL); // Final sample after 23 + 120.
         c.polled(c.next, t + ms(150), false, false);
         assert_eq!(c.poll_command(c.next), REFRESH);
+    }
+
+    #[test]
+    fn kitty_navigation_samples_early_then_polls_while_waiting_for_the_page() {
+        let t = Instant::now();
+        let mut c = RefreshClock::new(Graphics::Kitty, t);
+        c.scrolled(t);
+        c.navigated(t + ms(1));
+        assert_eq!(c.next, t + ms(16));
+        assert_eq!(c.poll_command(c.next), REFRESH);
+        c.polled(c.next, t + ms(17), false, false);
+        assert_eq!(c.next, t + ms(49));
+        c.polled(c.next, t + ms(202), false, false);
+        assert_eq!(c.next, t + ms(205));
     }
 
     #[test]
