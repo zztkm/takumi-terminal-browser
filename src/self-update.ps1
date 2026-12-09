@@ -8,9 +8,10 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Get-Version([string] $Tag) {
-    if ($Tag -cnotmatch '\Av(?<year>[1-9][0-9]{3})\.(?<month>[1-9]|1[0-2])\.(?<micro>0|[1-9][0-9]{0,19})(?<dev>-dev\.(?<n>0|[1-9][0-9]{0,19}))?\z') { return }
+    # Old releases retain their v-prefixed download paths, but version comparisons ignore the prefix.
+    if ($Tag -cnotmatch '\Av?(?<version>(?<year>[1-9][0-9]{3})\.(?<month>[1-9]|1[0-2])\.(?<micro>0|[1-9][0-9]{0,19})(?<dev>-dev\.(?<n>0|[1-9][0-9]{0,19}))?)\z') { return }
     [pscustomobject]@{
-        Tag = $Tag; Year = [int]$Matches.year; Month = [int]$Matches.month
+        Tag = $Tag; Version = $Matches.version; Year = [int]$Matches.year; Month = [int]$Matches.month
         Micro = [decimal]$Matches.micro; Stable = !$Matches.dev; Dev = [decimal]$Matches.n
         Assets = $null
     }
@@ -23,7 +24,7 @@ function Assert-Version($Path, $Version) {
     }
 }
 
-$installed = Get-Version ('v' + $InstalledVersion)
+$installed = Get-Version $InstalledVersion
 if (!$installed) { throw ('Unrecognized installed version: ' + $InstalledVersion) }
 $assetName = 'ttb-windows-x64.zip'
 $request = @{ UseBasicParsing = $true; UserAgent = 'ttb-self-update'; TimeoutSec = 60 }
@@ -44,7 +45,7 @@ $candidates = @(
     } while ($releases.Count -eq 100)
 )
 $latest = $candidates | Sort-Object Year, Month, Micro, Stable, Dev -Descending | Select-Object -First 1
-if ($latest.Tag -ceq $installed.Tag) {
+if ($latest.Version -ceq $installed.Version) {
     'ttb {0}: already up to date.' -f $InstalledVersion
     return
 }
@@ -53,7 +54,7 @@ if ($asset.Count -ne 1 -or $asset[0].digest -cnotmatch '\Asha256:([a-f0-9]{64})\
     throw ('Missing {0} or SHA-256 digest for {1}.' -f $assetName, $latest.Tag)
 }
 $digest = $Matches[1]
-$version = $latest.Tag.Substring(1)
+$version = $latest.Version
 if ($CheckOnly) {
     'ttb {0} -> {1}' -f $InstalledVersion, $version
     return

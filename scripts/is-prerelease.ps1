@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string] $PackageVersion
 )
 
-if ($Tag -cne "v$PackageVersion") {
+if ($Tag -cne $PackageVersion) {
     throw "Release tag '$Tag' does not match package version '$PackageVersion'."
 }
 

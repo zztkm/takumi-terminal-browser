@@ -53,25 +53,30 @@ $null = [IO.Directory]::CreateDirectory($dir)
 try {
     $pageOne = @(
         Release 'v2000.1.0-dev.0' $true
-        Release 'v2000.1.0-dev.01' $true
+        Release '2000.1.0-dev.0' $true
+        Release '2000.1.0-dev.01' $true
         Release 'v2000.1.1-dev' $true
+        Release 'V2000.1.2-dev.0' $true
     )
     Assert-Check $old ('ttb ' + $old + ': already up to date.')
+    $pageOne += Release 'v2000.1.0-dev.2' $true
+    Assert-Check $old ('ttb ' + $old + ' -> 2000.1.0-dev.2')
 
     $pageOne = @(Release 'v2001.1.0-dev.2' $true) * 100
     $pageTwo = @(
         Release 'v2000.12.0' $false
-        Release 'v2001.1.0-dev.10' $true
-        Release 'v2001.2.0' $false $true
-        Release 'v2002.1.0-dev.1' $false
-        Release 'v2002.1.0' $true
+        Release '2001.1.0-dev.10' $true
+        Release '2001.2.0' $false $true
+        Release '2002.1.0-dev.1' $false
+        Release '2002.1.0' $true
         Release 'v2003.01.0' $false
     )
     Assert-Check $old ('ttb ' + $old + ' -> 2001.1.0-dev.10')
     Assert-Check '2000.12.0' 'ttb 2000.12.0: already up to date.'
     Assert-Check '2002.1.0-dev.0' 'ttb 2002.1.0-dev.0: already up to date.'
-    $pageTwo += Release 'v2001.1.0' $false
+    $pageTwo += Release '2001.1.0' $false
     Assert-Check '2001.1.0-dev.10' 'ttb 2001.1.0-dev.10 -> 2001.1.0'
+    Assert-Check '2000.12.0' 'ttb 2000.12.0 -> 2001.1.0'
     $pageOne = @()
     Assert-Check $old ('ttb ' + $old + ': already up to date.')
 
@@ -81,7 +86,7 @@ try {
     $line = & $image --version
     if ($LASTEXITCODE -ne 0 -or $line -cnotmatch '\Attb (\S+)\z') { throw 'Expected a version in the release ZIP' }
     $version = $Matches[1]
-    $downloadTag = 'v' + $version
+    $downloadTag = $version
     $downloadPath = $zipPath
     $candidate = Release $downloadTag ($version.Contains('-dev'))
     $pageOne = @($candidate)
