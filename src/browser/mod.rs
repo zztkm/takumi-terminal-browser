@@ -24,7 +24,8 @@ use takumi_terminal_browser::{
     sixel,
 };
 const HOME: &str = "https://rex-browser.invalid/index.html";
-const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--trace-frames] [--vim] [http(s)://URL]
+const HELP: &str = "ttb browse [--graphics kitty|sixel] [--kitty-damage|--kitty-fast-capture] [--trace-frames] [--vim] [URL]
+Open an HTTP(S) URL or a local file URL (file:///C:/path/to/index.html).
 Requires WebView2 Evergreen Runtime. Extract the full release ZIP or build with scripts/Build-Browser.ps1.
 Default: Kitty (Rex), offline HTML home.
 Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
@@ -55,15 +56,24 @@ fn bad(s: &str) -> io::Error {
     io::Error::other(s)
 }
 fn url_ok(s: &str) -> bool {
+    // This is the input/wire check. The host independently validates URLs and
+    // decides whether a local navigation is allowed in its current context.
+    if s.len() > 4096 || !s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+        return false;
+    }
     let Some((scheme, rest)) = s.split_once("://") else {
         return false;
     };
+    if scheme.eq_ignore_ascii_case("file") {
+        let path = rest.split(['?', '#']).next().unwrap_or("");
+        return matches!(path.as_bytes(), [b'/', drive, b':', b'/', name @ ..]
+            if drive.is_ascii_alphabetic() && !name.is_empty()
+                && name.first() != Some(&b'/') && name.last() != Some(&b'/'));
+    }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         && !host.is_empty()
         && !host.contains('@')
-        && s.len() <= 4096
-        && s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
 const GEOMETRY_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -868,7 +878,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
             .into(),
             Effect::Open(s) => {
                 if !url_ok(&s) {
-                    screen.line(g, "Invalid HTTP(S) address")?;
+                    screen.line(g, "Invalid URL (use http(s):// or file:///C:/...)")?;
                     continue;
                 }
                 format!("open {s}")
@@ -934,16 +944,39 @@ mod tests {
     }
     #[test]
     fn url_and_safe_prompt_text() {
-        assert!(url_ok("https://example.org/path?q=x"));
+        for url in [
+            "https://example.org/path?q=x",
+            "file:///C:/dev/target/doc/index.html",
+            "FILE:///d:/space%20here/%E6%97%A5.html?mode=doc#section",
+        ] {
+            assert!(url_ok(url), "{url}");
+            assert_eq!(
+                BrowseOptions::parse([url.to_owned()].into_iter())
+                    .unwrap()
+                    .unwrap()
+                    .url,
+                url
+            );
+        }
         for s in [
             "https:///path",
-            "file:///tmp/a",
             "https://a@b/",
             "https://x/\nq",
             "https://x\\bad",
+            "file://server/share/index.html",
+            "file:////server/share/index.html",
+            "file://localhost/C:/doc/index.html",
+            "file:///tmp/a",
+            "file:///C:/",
+            "file:///C:/doc/#fragment",
+            "file:///C:/space here/index.html",
+            "file:///C:/日.html",
+            "file:///C:\\doc\\index.html",
+            "file:///C:/doc/\nindex.html",
+            "C:/doc/index.html",
             "javascript:alert(1)",
         ] {
-            assert!(!url_ok(s));
+            assert!(!url_ok(s), "{s}");
         }
         assert_eq!(safe_text("a\x1b[H漢", 5), "a?[H?");
     }

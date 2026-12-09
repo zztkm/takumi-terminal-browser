@@ -156,7 +156,7 @@ fn never_queries_redirected_output() {
         &["bench", "--frames", "1"],
         &["scroll", "cached"],
         &["browse"],
-        &["browse", "file:///C:/Windows"],
+        &["browse", "file:///C:/docs/index.html"],
         &["browse", "--graphics", "sixel"],
         &["compare", "--mode", "auto", "--case", "input"],
         &["rgb", "--ack"],

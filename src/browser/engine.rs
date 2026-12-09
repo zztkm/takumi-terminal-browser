@@ -845,6 +845,156 @@ mod tests {
         }
         Ok(())
     }
+    fn file_url(path: &Path) -> String {
+        let mut url = String::from("file:///");
+        for (i, b) in path.to_str().unwrap().bytes().enumerate() {
+            match b {
+                b'\\' => url.push('/'),
+                b':' if i == 1 => url.push(':'),
+                b if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) => url.push(b as char),
+                b => url.push_str(&format!("%{b:02X}")),
+            }
+        }
+        url
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_local_file_navigation() -> io::Result<()> {
+        const WEB: &str = "https://rex-browser.invalid/file-links.html";
+        for capture in [PNG, Capture::Rgb] {
+            let mut e = Engine::start_at(&host_exe(), (800, 500), capture)?;
+            let doc = e._dir.0.join("local docs/api");
+            fs::create_dir_all(&doc)?;
+            let index = doc.join("資料 #1.html");
+            let local = format!("{}?view=api", file_url(&index));
+            let other = file_url(&doc.join("other.html"));
+            fs::write(
+                index,
+                r#"<!doctype html><link rel="stylesheet" href="../theme.css"><body>
+                <a href="other.html">API</a><script src="../theme.js"></script>"#,
+            )?;
+            fs::write(
+                doc.join("other.html"),
+                "<!doctype html><body style='background:gold'><h1>API</h1>",
+            )?;
+            fs::write(
+                doc.join("../theme.css"),
+                "body.ready{background:rgb(10,80,180);margin:0}a{display:block;width:200px;height:80px}",
+            )?;
+            fs::write(doc.join("../theme.js"), "document.body.className='ready'")?;
+            fs::write(
+                e._dir.0.join("home/file-links.html"),
+                format!(
+                    "<!doctype html><style>a,button{{display:block;width:200px;height:80px}}</style>\
+                    <a href='{local}'>File</a><button onclick='history.back()'>Back</button>\
+                    <iframe src='{other}'></iframe>"
+                ),
+            )?;
+
+            let first = e.request(&format!("open {local}"))?;
+            assert!(!first.notice && first.status == local, "{}", first.status);
+            assert_eq!(first.size, Some((800, 500)));
+            if capture == Capture::Rgb {
+                assert_eq!(&first.image[..3], &[10, 80, 180]); // Both parent CSS and JS loaded.
+            }
+            e.request("next")?;
+            assert_eq!(e.request("follow")?.status, other);
+            assert_eq!(e.request("back")?.status, local);
+            assert_eq!(e.request("click 100 30")?.status, other);
+            let web = e.request(&format!("open {WEB}"))?;
+            assert_eq!(web.status, WEB);
+            if capture == Capture::Rgb {
+                // The local page has a gold background, which must not render in the iframe.
+                let offset = (800 * 200 + 50) * 3;
+                assert_ne!(&web.image[offset..offset + 3], &[255, 215, 0]);
+            }
+            assert_eq!(e.request("next")?.status, "No selectable links");
+            e.request("tab")?;
+            let refused = e.request("follow")?;
+            assert!(refused.notice && refused.status.contains("blocked"));
+            e.request("click 100 30")?;
+            assert_eq!(e.request("paint")?.status, WEB);
+            e.request("click 100 120")?; // A web document cannot traverse back to a file itself.
+            assert_eq!(e.request("paint")?.status, WEB);
+
+            if capture == PNG {
+                let reply = e.request("defer-nav back")?;
+                assert!(!reply.notice && reply.image.is_empty(), "{}", reply.status);
+                refresh_until(&mut e, &other)?;
+                e.request("defer-nav forward")?;
+                refresh_until(&mut e, WEB)?;
+                let reply = e.request(&format!("defer-nav open {local}"))?;
+                assert!(!reply.notice && reply.image.is_empty(), "{}", reply.status);
+                refresh_until(&mut e, &local)?;
+            } else {
+                assert_eq!(e.request("back")?.status, other);
+                assert_eq!(e.request("forward")?.status, WEB);
+                assert_eq!(e.request(&format!("open {local}"))?.status, local);
+            }
+            assert_eq!(e.request("reload")?.status, local);
+            assert_eq!(e.request("back")?.status, WEB);
+            assert_eq!(e.request("forward")?.status, local);
+
+            let missing = e.request(&format!("open {}", file_url(&doc.join("missing.html"))))?;
+            assert!(missing.notice && missing.status.contains("not found"));
+            for invalid in [
+                "file://server.invalid/share/doc.html",
+                "file:////server.invalid/share/doc.html",
+                "file:///C:/doc%2findex.html",
+                "file:///C:/doc%5cindex.html",
+                "file:///C:/doc%3aindex.html",
+                "file:///C:/doc%00index.html",
+                "file:///C:/doc%ZZindex.html",
+            ] {
+                let denied = e.request(&format!("open {invalid}"))?;
+                assert!(denied.notice && denied.image.is_empty(), "{invalid}");
+            }
+            assert_eq!(e.request("paint")?.status, local);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_blocks_web_redirect_to_file() -> io::Result<()> {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let mut e = Engine::start_at(&host_exe(), (320, 240), PNG)?;
+        let index = e._dir.0.join("index.html");
+        fs::write(&index, "<!doctype html><h1>Local file</h1>")?;
+        let local = file_url(&index);
+        let destination = format!("{local}#redirected");
+        assert_eq!(e.request(&format!("open {local}"))?.status, local);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no HTTP navigation request");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let result = e.request(&format!("open http://{address}/"));
+        server.join().expect("test HTTP server")?;
+        assert!(result?.notice);
+        assert_ne!(e.request("paint")?.status, format!("{local}#redirected"));
+        Ok(())
+    }
+
     // Build-Browser.ps1 creates the optional helper; cargo test alone need not have an SDK.
     #[test]
     #[ignore = "requires built WebView2 host + desktop runtime"]
