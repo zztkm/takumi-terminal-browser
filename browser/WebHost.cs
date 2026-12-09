@@ -2,6 +2,7 @@
 // the live document and the WebView2 message pump. No debugging TCP endpoint.
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -44,8 +45,85 @@ internal static class WebHost {
     }
 }
 
+// One STA, off-screen HWND, environment and temporary profile per browse session.
 internal sealed class PageHost:Form {
-    readonly string root; readonly Size pixels; readonly bool rawRgb, damage, asyncPng;
+    readonly string root,format;
+    readonly Dictionary<uint,PageTab> tabs=new Dictionary<uint,PageTab>();
+    readonly Stream stdout=Console.OpenStandardOutput();
+    PageTab active;
+    public uint ChromeRevision;
+    CoreWebView2Environment env;
+    public int Result=1;
+    protected override bool ShowWithoutActivation {get{return true;}}
+    public PageHost(string root,Size pixels,string format){
+        this.root=root;this.format=format;
+        FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
+        AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
+        Shown+=async delegate{await Loop();};
+    }
+    async Task<PageTab> Create(uint id,Size size,bool home){
+        var tab=new PageTab(root,format,id,stdout,this);
+        try{
+            await tab.Initialize(env,Handle,size);
+            if(home)await tab.OpenHome();
+            tabs.Add(id,tab);
+            return tab;
+        }catch{tab.Dispose();throw;}
+    }
+    async Task ChangeTab(string cmd){
+        var args=cmd.Split(' ');uint id;
+        if(args.Length!=4||!uint.TryParse(args[2],out id)||id==0)throw new ArgumentException();
+        Size size=PageTab.ParseSize(args[3]);
+        bool create=args[1]=="new",close=args[1]=="close";
+        if(!create && !close && args[1]!="switch")throw new ArgumentException();
+        if(create && (tabs.Count>=32||tabs.ContainsKey(id)))throw new ArgumentException();
+        if(!create && (!tabs.ContainsKey(id)||tabs[id]==active))throw new ArgumentException();
+        // No unsolicited replies. Finish/discard the old capture BEFORE replacing
+        // the active surface; even an A -> B -> A switch cannot revive that frame.
+        await active.DrainRefresh();
+        var next=create?await Create(id,size,true):tabs[id];
+        var previous=active;
+        previous.Hide();
+        active=next;
+        if(close){tabs.Remove(previous.Id);previous.Dispose();}
+        ClientSize=size;
+        active.Show(size);
+        await active.Respond("paint");
+    }
+    void DrawToolbar(string spec){
+        var p=spec.Split(new[]{' '},6,StringSplitOptions.None);int cols,caret;
+        if(p.Length!=6 || !int.TryParse(p[1],out cols) || !int.TryParse(p[3],out caret) || (p[4]!="0" && p[4]!="1"))throw new ArgumentException();
+        var size=PageTab.ParseSize(p[0]);
+        using(var bitmap=Toolbar.Paint(size,cols,p[2],caret,p[4]=="1",p[5],active.Site,id=>tabs[id].Site)){
+            active.SendToolbar(bitmap);
+        }
+    }
+    async Task Loop(){
+        try{
+            env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"profile"),null);
+            active=await Create(1,ClientSize,false);
+            for(;;){
+                string cmd=await Task.Run(()=>Console.ReadLine());
+                if(cmd==null||cmd=="quit")break;
+                try{
+                    if(cmd.StartsWith("toolbar ",StringComparison.Ordinal)){DrawToolbar(cmd.Substring(8));continue;}
+                    if(cmd.StartsWith("tabs ",StringComparison.Ordinal)){await ChangeTab(cmd);continue;}
+                    if(cmd.StartsWith("resize ",StringComparison.Ordinal)){
+                        var size=PageTab.ParseSize(cmd.Substring(7));await active.DrainRefresh();ClientSize=size;
+                    }
+                    await active.Respond(cmd);
+                }catch(Exception e){active.Fail(e);}
+            }
+            Result=0;
+        }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}
+        finally{foreach(var tab in tabs.Values)tab.Dispose();Close();}
+    }
+}
+
+internal sealed class PageTab:IDisposable {
+    readonly string root; readonly bool rawRgb, damage, asyncPng;
+    public readonly uint Id;
+    bool inputPending;
     Task<Snapshot> pendingRefresh;
     ulong refreshNavigation;
     Size refreshSize;
@@ -56,9 +134,8 @@ internal sealed class PageHost:Form {
     bool fastPng;
     const int MaxPng=40*1024*1024, MaxScreenshotJson=(MaxPng+2)/3*4+256;
     readonly JavaScriptSerializer screenshotJson=new JavaScriptSerializer(){MaxJsonLength=MaxScreenshotJson};
-    readonly Stream stdout=Console.OpenStandardOutput();
+    readonly Stream stdout;
     CoreWebView2Controller controller; CoreWebView2 page;
-    public int Result=1;
     ulong navigation; ulong? editing;
     // The event callbacks and command loop run on the same STA. Coalesce changes
     // here, never queue a frame per notification or write unsolicited pipe data.
@@ -70,14 +147,31 @@ internal sealed class PageHost:Form {
     int[] lastPixels, scratchPixels;
     Size lastSize;
     ulong lastNavigation;
-    protected override bool ShowWithoutActivation {get{return true;}}
-    public PageHost(string root,Size pixels,string format){
-        this.root=root;this.pixels=pixels;rawRgb=format=="rgb";damage=format=="damage";
-        asyncPng=!rawRgb && !damage;
-        fastPng=damage || format=="async-fast-png";
-        FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
-        AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
-        Shown+=async delegate{await Loop();};
+    readonly PageHost host;
+    Bitmap favicon;
+    bool iconLoading,iconDirty,disposed;
+    public Toolbar.Site Site {get{return new Toolbar.Site{Url=page.Source??"",Title=page.DocumentTitle,Icon=favicon};}}
+    public PageTab(string root,string format,uint id,Stream stream,PageHost host){
+        this.host=host;this.root=root;Id=id;stdout=stream;rawRgb=format=="rgb";damage=format=="damage";
+        asyncPng=!rawRgb && !damage;fastPng=damage||format=="async-fast-png";
+    }
+    public static Size ParseSize(string value){
+        var parts=value.Split('x');int w,h;
+        if(parts.Length!=2||!int.TryParse(parts[0],out w)||!int.TryParse(parts[1],out h)||w<1||h<1||w>4096||h>4096||(long)w*h>8294400)throw new ArgumentException();
+        return new Size(w,h);
+    }
+    public Task OpenHome(){return Act("open https://rex-browser.invalid/index.html");}
+    public void Hide(){
+        controller.IsVisible=false;editing=null;lastDigest=null;lastPixels=null;scratchPixels=null;
+    }
+    public void Show(Size size){
+        controller.Bounds=new Rectangle(Point.Empty,size);controller.IsVisible=true;dirty=true;
+    }
+    public void Dispose(){
+        disposed=true;
+        if(favicon!=null){favicon.Dispose();favicon=null;}
+        if(pendingRefresh!=null)ObserveLateFault(pendingRefresh);
+        if(controller!=null)controller.Close();
     }
     static bool AllowedHttp(string s){Uri u;return s!=null && s.Length<=4096 && Uri.TryCreate(s,UriKind.Absolute,out u) && (u.Scheme=="https"||u.Scheme=="http") && u.Host.Length!=0 && u.UserInfo.Length==0;}
     static readonly char[] FileUrlSuffix={'?','#'};
@@ -124,13 +218,47 @@ internal sealed class PageHost:Form {
         if(permit!=null)permit.Started.TrySetResult(allow && explicitFile);
         return allow;
     }
-    async Task Initialize(){
-        var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"profile"),null);
-        controller=await env.CreateCoreWebView2ControllerAsync(Handle);
+    // Runtime-provided PNG only. Do not fetch arbitrary favicon URLs or hand
+    // page-supplied markup to the toolbar. Coalesce updates to one task per tab.
+    async void UpdateIcon(){
+        iconDirty=true;if(iconLoading||disposed)return;iconLoading=true;
+        try{
+            while(iconDirty&&!disposed){
+                iconDirty=false;var url=page.Source;
+                using(var data=await page.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png)){
+                    if(disposed||iconDirty||page.Source!=url||data==null)continue;
+                    // The WebView2 stream need not implement Seek or Length.
+                    const int limit=256*1024;
+                    // COMStreamWrapper only supports reads at buffer offset zero.
+                    byte[] bytes,chunk=new byte[8192];using(var copy=new MemoryStream()){
+                        int n;while(copy.Length<=limit && (n=data.Read(chunk,0,chunk.Length))!=0)copy.Write(chunk,0,n);
+                        if(copy.Length>limit)continue;
+                        bytes=copy.ToArray();
+                    }
+                    if(bytes.Length<24||bytes.Length>limit||BigEndian(bytes,0)!=unchecked((int)0x89504e47u)
+                        ||BigEndian(bytes,4)!=0x0d0a1a0a||BigEndian(bytes,8)!=13||BigEndian(bytes,12)!=0x49484452
+                        ||BigEndian(bytes,16)<1||BigEndian(bytes,16)>256||BigEndian(bytes,20)<1||BigEndian(bytes,20)>256)continue;
+                    using(var memory=new MemoryStream(bytes,false))
+                    using(var img=Image.FromStream(memory)){
+                        var next=new Bitmap(img,32,32);if(favicon!=null)favicon.Dispose();favicon=next;host.ChromeRevision++;
+                    }
+                }
+            }
+        } catch(Exception){/* A missing/unsupported favicon uses the neutral glyph. */}
+        finally{iconLoading=false;}
+    }
+    public async Task Initialize(CoreWebView2Environment env,IntPtr handle,Size pixels){
+        controller=await env.CreateCoreWebView2ControllerAsync(handle);
         controller.Bounds=new Rectangle(Point.Empty,pixels);controller.IsVisible=true;page=controller.CoreWebView2;
         page.Settings.AreHostObjectsAllowed=false;page.Settings.IsWebMessageEnabled=false;
         page.Settings.AreDevToolsEnabled=false;page.Settings.AreDefaultContextMenusEnabled=false;
         page.Settings.AreDefaultScriptDialogsEnabled=false;page.IsMuted=true;
+        page.DocumentTitleChanged+=(s,e)=>{host.ChromeRevision++;};
+        page.SourceChanged+=(s,e)=>{
+            if(e.IsNewDocument && favicon!=null){favicon.Dispose();favicon=null;}
+            host.ChromeRevision++;
+        };
+        try{page.FaviconChanged+=(s,e)=>{UpdateIcon();};}catch(NotImplementedException){}
         page.NavigationStarting+=(s,e)=>{
             navigation=e.NavigationId;editing=null;
             if(!AllowNavigation(e))e.Cancel=true;
@@ -339,9 +467,7 @@ internal sealed class PageHost:Form {
         } else if(cmd.StartsWith("wheel ",StringComparison.Ordinal)){
             await Wheel(cmd.Substring(6));
         } else if(cmd.StartsWith("resize ",StringComparison.Ordinal)){
-            var parts=cmd.Substring(7).Split('x'); int w,h;
-            if(parts.Length!=2||!int.TryParse(parts[0],out w)||!int.TryParse(parts[1],out h)||w<1||h<1||w>4096||h>4096||(long)w*h>8294400)throw new ArgumentException();
-            ClientSize=new Size(w,h);controller.Bounds=new Rectangle(Point.Empty,ClientSize);
+            controller.Bounds=new Rectangle(Point.Empty,ParseSize(cmd.Substring(7)));
         } else switch(cmd){
             case "back": if(!page.CanGoBack)return "No back history";await TraverseHistory(true,deferred);break;
             case "forward": if(!page.CanGoForward)return "No forward history";await TraverseHistory(false,deferred);break;
@@ -390,17 +516,21 @@ internal sealed class PageHost:Form {
         png.Position=0;
         using(var image=Image.FromStream(png)){
             if(image.Size!=size)throw new IOException("WebView2 snapshot size mismatch");
-            using(var bitmap=new Bitmap(size.Width,size.Height,PixelFormat.Format24bppRgb)){
-                using(var g=Graphics.FromImage(bitmap)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}
-                var bits=bitmap.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
-                try{
-                    int row=size.Width*3;
-                    byte[] rgb=new byte[row*size.Height];
-                    for(int y=0;y<size.Height;y++)Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),rgb,y*row,row);
-                    for(int i=0;i<rgb.Length;i+=3){byte blue=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=blue;}
-                    return rgb;
-                }finally{bitmap.UnlockBits(bits);}
-            }
+            return ToRgb(image);
+        }
+    }
+    static byte[] ToRgb(Image image){
+        Size size=image.Size;
+        using(var bitmap=new Bitmap(size.Width,size.Height,PixelFormat.Format24bppRgb)){
+            using(var g=Graphics.FromImage(bitmap)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}
+            var bits=bitmap.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+            try{
+                int row=size.Width*3;
+                byte[] rgb=new byte[row*size.Height];
+                for(int y=0;y<size.Height;y++)Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),rgb,y*row,row);
+                for(int i=0;i<rgb.Length;i+=3){byte blue=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=blue;}
+                return rgb;
+            }finally{bitmap.UnlockBits(bits);}
         }
     }
     static void ReadArgb(MemoryStream png,Size size,int[] pixels){
@@ -440,11 +570,25 @@ internal sealed class PageHost:Form {
         bool delta=!patch.IsEmpty;
         int metadata=delta?24:rawRgb && image.Length!=0?8:0;
         using(var w=new BinaryWriter(stdout,Encoding.UTF8,true)){
+            // Versioned envelope: active tab and authoritative URL, even on a
+            // no-paint/pending/error reply. Never turn a truncated URL into a destination.
+            string source=page.Source??"";
+            byte[] url=source.Length>4096?Empty:Encoding.UTF8.GetBytes(source);
+            if(url.Length>4096)url=Empty;
+            w.Write(0x32425454u);w.Write(Id);w.Write(url.Length);w.Write(host.ChromeRevision);w.Write(url); // TTB2
             w.Write(damage?0x39574252u:rawRgb?0x38574252u:0x31414252u);w.Write(text.Length);w.Write(image.Length+metadata);
             w.Write((editable?1u:0u)|(notice?2u:0u)|(delta?4u:0u)|(pending?8u:0u));w.Write(text);
             if(metadata!=0){w.Write(size.Width);w.Write(size.Height);}
             if(delta){w.Write(patch.X);w.Write(patch.Y);w.Write(patch.Width);w.Write(patch.Height);}
             w.Write(image);w.Flush();
+        }
+    }
+    public void SendToolbar(Bitmap bitmap){
+        // Do not update the page's lastPixels/lastDigest or consume pendingRefresh.
+        if(rawRgb){Send("",ToRgb(bitmap),EditActive,false,bitmap.Size);return;}
+        using(var png=new MemoryStream()){
+            bitmap.Save(png,ImageFormat.Png);
+            Send("",png.ToArray(),EditActive,false,bitmap.Size);
         }
     }
     void SendSnapshot(string status,MemoryStream png,Size size,bool refresh,bool notice){
@@ -529,7 +673,7 @@ internal sealed class PageHost:Form {
         Send(page.Source,frame.Image,EditActive,false);
         lastDigest=frame.Digest;
     }
-    async Task DrainRefresh(){
+    public async Task DrainRefresh(){
         var task=pendingRefresh;
         if(task==null)return;
         pendingRefresh=null;
@@ -537,90 +681,79 @@ internal sealed class PageHost:Form {
         // second capture until WebView2 returns from the first one.
         try{await task;}catch{ /* The discarded task can fail without affecting the redraw. */ }
     }
-    async Task Loop(){
-        try{
-            await Initialize();
-            bool inputPending=false;
-            for(;;){
-                string cmd=await Task.Run(()=>Console.ReadLine()); // stdin is the private Rust pipe
-                if(cmd==null||cmd=="quit")break;
-                try {
-                    if(asyncPng && cmd=="poll-refresh"){PollRefresh();continue;}
-                    if(asyncPng && cmd.StartsWith(DeferNav,StringComparison.Ordinal)){
-                        string action=cmd.Substring(DeferNav.Length);
-                        if(action!="back" && action!="forward" && action!="reload" && action!="follow"
-                            && !action.StartsWith("open ",StringComparison.Ordinal) && !action.StartsWith("click ",StringComparison.Ordinal)
-                            && !action.StartsWith(ClickEdit,StringComparison.Ordinal))throw new ArgumentException();
-                        discardRefresh=true;navigationNotice=null;
-                        string navNote=await Act(action,true);
-                        inputPending|=navNote==null;
-                        Send(navNote??"",Empty,EditActive,navNote!=null);continue;
-                    }
-                    if(cmd.StartsWith(FormText,StringComparison.Ordinal)||cmd.StartsWith(FormKey,StringComparison.Ordinal)){
-                        string editNote=await EditForm(cmd);
-                        // Don't capture a full viewport for each keystroke. The
-                        // next refresh coalesces paints from a burst of input.
-                        if(editNote==null)inputPending=true;
-                        Send(editNote??page.Source,Empty,EditActive,editNote!=null);continue;
-                    }
-                    if(!rawRgb && cmd.StartsWith(DeferScroll,StringComparison.Ordinal)){
-                        string scroll=cmd.Substring(DeferScroll.Length);
-                        if(scroll!="up" && scroll!="down" && !scroll.StartsWith("wheel ",StringComparison.Ordinal))throw new ArgumentException();
-                        await Act(scroll);
-                        // Return after dispatch: no settle sleep or snapshot on the input path.
-                        Send("",Empty,EditActive,false);continue;
-                    }
-                    bool scrollRefresh=!rawRgb && cmd=="refresh-scroll";
-                    bool refresh=cmd=="refresh" || scrollRefresh;
-                    string note=null;
-                    if(refresh){
-                        // During a scroll burst the Rust clock requests bounded samples even
-                        // when compositor movement doesn't emit a LayerTree paint notification.
-                        if(asyncPng && pendingRefresh!=null){Send("",Empty,EditActive,false,pending:true);continue;}
-                        if(navigationNotice!=null){
-                            Send(navigationNotice,Empty,EditActive,true);navigationNotice=null;continue;
-                        }
-                        bool due=scrollRefresh || inputPending || ((watching || asyncPng) && dirty)
-                            || (!watching && sinceCapture.ElapsedMilliseconds>=1000);
-                        // CapturePreview can still refer to the previous document before ContentLoading.
-                        if(awaitingContent || !due){Send("",Empty,EditActive,false);continue;}
-                    }else{
-                        discardRefresh=true;
-                        if(!rawRgb && cmd.StartsWith(ClickFocus,StringComparison.Ordinal)){
-                            if(await PageClick(cmd.Substring(ClickFocus.Length),true,true)){
-                                // Keep the existing page and let the next refresh capture focus and any typing.
-                                inputPending=true;
-                                Send("",Empty,true,false);continue;
-                            }
-                        }else{
-                            // CDP validates the captured dimensions. Resizing a surface
-                            // with a request in flight could falsely disable fast PNG.
-                            if(asyncPng && cmd.StartsWith("resize ",StringComparison.Ordinal))await DrainRefresh();
-                            note=await Act(cmd);
-                        }
-                        await Task.Delay(75); // snapshot, not a paint fence
-                        if(asyncPng)await DrainRefresh();
-                    }
-                    // Clear BEFORE awaiting: a paint received during capture must survive.
-                    dirty=false;inputPending=false;sinceCapture.Restart();
-                    if(asyncPng && refresh){StartRefresh();continue;}
-                    ulong before=navigation;
-                    Size size=controller.Bounds.Size;
-                    using(var png=await CapturePng(size,refresh)){
-                        if(png.Length==0||png.Length>MaxPng)throw new IOException();
-                        png.Position=0;
-                        byte[] digest;using(var sha=SHA256.Create()){digest=sha.ComputeHash(png);}
-                        if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,EditActive,false);continue;}
-                        SendSnapshot(note??page.Source,png,size,refresh && before==navigation,note!=null);
-                        lastDigest=digest;
-                    }
-                }catch(Exception e){dirty=true;discardRefresh=true;navigationNotice=null;editing=null;lastPixels=null;lastDigest=null;Send("Operation failed: "+e.GetType().Name,Empty,false,true);}
-            }
-            Result=0;
-        }catch(Exception e){Console.Error.WriteLine("WebView2 host: "+e.GetType().Name+" (0x"+e.HResult.ToString("X8")+")");}
-        finally{
-            if(pendingRefresh!=null)ObserveLateFault(pendingRefresh);
-            try{if(controller!=null)controller.Close();}finally{Close();}
+    public async Task Respond(string cmd){
+        if(asyncPng && cmd=="poll-refresh"){PollRefresh();return;}
+        if(asyncPng && cmd.StartsWith(DeferNav,StringComparison.Ordinal)){
+            string action=cmd.Substring(DeferNav.Length);
+            if(action!="back" && action!="forward" && action!="reload" && action!="follow"
+                && !action.StartsWith("open ",StringComparison.Ordinal) && !action.StartsWith("click ",StringComparison.Ordinal)
+                && !action.StartsWith(ClickEdit,StringComparison.Ordinal))throw new ArgumentException();
+            discardRefresh=true;navigationNotice=null;
+            string navNote=await Act(action,true);
+            inputPending|=navNote==null;
+            Send(navNote??"",Empty,EditActive,navNote!=null);return;
         }
+        if(cmd.StartsWith(FormText,StringComparison.Ordinal)||cmd.StartsWith(FormKey,StringComparison.Ordinal)){
+            string editNote=await EditForm(cmd);
+            // Don't capture a full viewport for each keystroke. The
+            // next refresh coalesces paints from a burst of input.
+            if(editNote==null)inputPending=true;
+            Send(editNote??page.Source,Empty,EditActive,editNote!=null);return;
+        }
+        if(!rawRgb && cmd.StartsWith(DeferScroll,StringComparison.Ordinal)){
+            string scroll=cmd.Substring(DeferScroll.Length);
+            if(scroll!="up" && scroll!="down" && !scroll.StartsWith("wheel ",StringComparison.Ordinal))throw new ArgumentException();
+            await Act(scroll);
+            // Return after dispatch: no settle sleep or snapshot on the input path.
+            Send("",Empty,EditActive,false);return;
+        }
+        bool scrollRefresh=!rawRgb && cmd=="refresh-scroll";
+        bool refresh=cmd=="refresh" || scrollRefresh;
+        string note=null;
+        if(refresh){
+            // During a scroll burst the Rust clock requests bounded samples even
+            // when compositor movement doesn't emit a LayerTree paint notification.
+            if(asyncPng && pendingRefresh!=null){Send("",Empty,EditActive,false,pending:true);return;}
+            if(navigationNotice!=null){
+                Send(navigationNotice,Empty,EditActive,true);navigationNotice=null;return;
+            }
+            bool due=scrollRefresh || inputPending || ((watching || asyncPng) && dirty)
+                || (!watching && sinceCapture.ElapsedMilliseconds>=1000);
+            // CapturePreview can still refer to the previous document before ContentLoading.
+            if(awaitingContent || !due){Send("",Empty,EditActive,false);return;}
+        }else{
+            discardRefresh=true;
+            if(!rawRgb && cmd.StartsWith(ClickFocus,StringComparison.Ordinal)){
+                if(await PageClick(cmd.Substring(ClickFocus.Length),true,true)){
+                    // Keep the existing page and let the next refresh capture focus and any typing.
+                    inputPending=true;
+                    Send("",Empty,true,false);return;
+                }
+            }else{
+                // CDP validates the captured dimensions. Resizing a surface
+                // with a request in flight could falsely disable fast PNG.
+                if(asyncPng && cmd.StartsWith("resize ",StringComparison.Ordinal))await DrainRefresh();
+                note=await Act(cmd);
+            }
+            await Task.Delay(75); // snapshot, not a paint fence
+            if(asyncPng)await DrainRefresh();
+        }
+        // Clear BEFORE awaiting: a paint received during capture must survive.
+        dirty=false;inputPending=false;sinceCapture.Restart();
+        if(asyncPng && refresh){StartRefresh();return;}
+        ulong before=navigation;
+        Size size=controller.Bounds.Size;
+        using(var png=await CapturePng(size,refresh)){
+            if(png.Length==0||png.Length>MaxPng)throw new IOException();
+            png.Position=0;
+            byte[] digest;using(var sha=SHA256.Create()){digest=sha.ComputeHash(png);}
+            if(refresh && lastDigest!=null && digest.SequenceEqual(lastDigest)){Send("",Empty,EditActive,false);return;}
+            SendSnapshot(note??page.Source,png,size,refresh && before==navigation,note!=null);
+            lastDigest=digest;
+        }
+    }
+    public void Fail(Exception e){
+        dirty=true;discardRefresh=true;navigationNotice=null;editing=null;lastPixels=null;lastDigest=null;
+        Send("Operation failed: "+e.GetType().Name,Empty,false,true);
     }
 }

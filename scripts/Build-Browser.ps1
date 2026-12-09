@@ -36,7 +36,7 @@ try{
     if($LASTEXITCODE){throw 'Cargo metadata failed'}
     $target=($metadata | ConvertFrom-Json).target_directory
     $bin=Join-Path $target $profileDir
-    & $csc /nologo /warn:4 /warnaserror+ /platform:x64 /optimize+ /target:exe "/out:$bin\ttb-webview2-host.exe" "/reference:$core" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll browser\WebHost.cs
+    & $csc /nologo /warn:4 /warnaserror+ /platform:x64 /optimize+ /target:exe "/out:$bin\ttb-webview2-host.exe" "/reference:$core" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll browser\WebHost.cs browser\Toolbar.cs
     if($LASTEXITCODE){throw 'WebView2 bridge build failed (use a recent .NET Framework WebView2 SDK)'}
     if($Package){
         $zip=Join-Path $target 'ttb-windows-x64.zip'

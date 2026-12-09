@@ -1,4 +1,5 @@
 //! Key-down reducer after Win32 decoding. Effects are interpreted by the UI.
+use super::{address::Draft, chrome::TabAction};
 use crate::console::KeyPress;
 
 pub(super) const ADDRESS_LIMIT: usize = 4096;
@@ -11,7 +12,7 @@ const SHIFT: u32 = 0x10;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum State {
     Normal,
-    Address(String),
+    Address(Draft),
     Editing,
     Stopped,
 }
@@ -27,6 +28,7 @@ pub(super) enum Effect {
     Text(u8, u16),
     EditKey { code: u16, repeat: u16, shift: bool },
     Focus(bool),
+    Tab(TabAction),
     Command(&'static str),
     Redraw,
 }
@@ -60,7 +62,16 @@ impl State {
         }
     }
 
-    pub(super) fn press(&mut self, vim: bool, key: KeyPress) -> Effect {
+    pub fn address(&mut self, source: &str) -> Effect {
+        let blur = *self == Self::Editing;
+        *self = Self::Address(Draft::selected(source));
+        Effect::ShowAddress { blur }
+    }
+    #[cfg(test)]
+    fn press(&mut self, vim: bool, key: KeyPress) -> Effect {
+        self.press_at(vim, key, "")
+    }
+    pub(super) fn press_at(&mut self, vim: bool, key: KeyPress, source: &str) -> Effect {
         use Effect::*;
         let KeyPress {
             unit,
@@ -79,21 +90,32 @@ impl State {
         // Ignore lock and enhanced-key flags when matching shortcut chords.
         let mods = modifiers & (ALT | CTRL | SHIFT);
         let shift = mods & SHIFT != 0;
+        let ctrl_only = mods != 0 && mods & !CTRL == 0;
+        // A Ctrl chord can arrive with a native key code or only a C0 character.
+        let ctrl = |letter: u8| {
+            let control = u16::from(letter & 0x1f);
+            (unit == control && mods == 0)
+                || (ctrl_only && (unit == control || virtual_key == u16::from(letter)))
+        };
+        if ctrl(b'T') {
+            return Tab(TabAction::New);
+        }
+        if ctrl(b'W') {
+            return Tab(TabAction::Close);
+        }
+        if mods & CTRL != 0 && mods & ALT == 0 && (virtual_key == 9 || unit == 9) {
+            return Tab(if shift {
+                TabAction::Prev
+            } else {
+                TabAction::Next
+            });
+        }
         if !matches!(self, Self::Address(_)) {
-            let ctrl_only = mods != 0 && mods & !CTRL == 0;
-            // A Ctrl chord can arrive with a native key code or only a C0 character.
-            let ctrl = |letter: u8| {
-                let control = u16::from(letter & 0x1f);
-                (unit == control && mods == 0)
-                    || (ctrl_only && (unit == control || virtual_key == u16::from(letter)))
-            };
             let alt_only = mods != 0 && mods & !ALT == 0;
             let alt_d = alt_only && virtual_key == u16::from(b'D');
             let f6 = mods == 0 && virtual_key == 0x75;
             if ctrl(b'L') || alt_d || f6 {
-                let blur = *self == Self::Editing;
-                *self = Self::Address(String::new());
-                return ShowAddress { blur };
+                return self.address(source);
             }
             if alt_only && virtual_key == 0x25 {
                 return Command("back");
@@ -139,24 +161,20 @@ impl State {
                 *self = Self::Normal;
                 return Dismiss;
             }
+            if ctrl(b'A') {
+                s.selected = !s.text.is_empty();
+                return ShowAddress { blur: false };
+            }
             if mods & (ALT | CTRL) != 0 {
                 return Ignore;
             }
             return match unit {
                 13 => {
-                    let effect = Open(std::mem::take(s));
+                    let effect = Open(std::mem::take(&mut s.text));
                     *self = Self::Normal;
                     effect
                 }
-                8 | 127 => {
-                    s.truncate(s.len().saturating_sub(usize::from(repeat)));
-                    ShowAddress { blur: false }
-                }
-                33..=126 => {
-                    let n = usize::from(repeat).min(ADDRESS_LIMIT - s.len());
-                    s.extend(std::iter::repeat_n(char::from(unit as u8), n));
-                    ShowAddress { blur: false }
-                }
+                _ if s.edit(unit, virtual_key, repeat) => ShowAddress { blur: false },
                 _ => Ignore,
             };
         }
@@ -182,7 +200,7 @@ impl State {
             118 => Redraw,
             105 => BeginText,
             111 => {
-                *self = Self::Address(String::new());
+                *self = Self::Address(Draft::default());
                 ShowAddress { blur: false }
             }
             _ => Ignore,
@@ -201,6 +219,48 @@ mod tests {
         }
     }
     #[test]
+    fn address_is_a_selected_copy_not_a_live_url_or_a_page_input() {
+        let url = "https://example.org/path";
+        let mut state = State::Editing;
+        assert_eq!(
+            state.press_at(false, key(12, 1), url),
+            Effect::ShowAddress { blur: true }
+        );
+        state.edit_reply(false);
+        assert_eq!(
+            state.press_at(false, key(13, 1), "redirect"),
+            Effect::Open(url.into())
+        );
+        state.address(url);
+        assert_eq!(
+            state.press(false, key(b'x'.into(), 2)),
+            Effect::ShowAddress { blur: false }
+        );
+        let left = KeyPress {
+            virtual_key: 37,
+            ..key(0, 1)
+        };
+        state.press(false, left);
+        state.press(false, key(b'y'.into(), 1));
+        assert_eq!(state.press(false, key(13, 1)), Effect::Open("xyx".into()));
+        state.address(url);
+        assert_eq!(state.press(false, key(27, 1)), Effect::Dismiss);
+        for (mods, op) in [(8, TabAction::Next), (8 | 16, TabAction::Prev)] {
+            assert_eq!(
+                state.press(
+                    false,
+                    KeyPress {
+                        virtual_key: 9,
+                        modifiers: mods,
+                        ..key(0, 1)
+                    }
+                ),
+                Effect::Tab(op)
+            );
+        }
+    }
+
+    #[test]
     fn plain_dispatch_all_code_units() {
         for unit in 0..=u16::MAX {
             let mut state = State::Normal;
@@ -209,10 +269,12 @@ mod tests {
                 9 => (Effect::Focus(false), State::Normal),
                 12 => (
                     Effect::ShowAddress { blur: false },
-                    State::Address(String::new()),
+                    State::Address(Draft::default()),
                 ),
                 13 => (Effect::Command("follow"), State::Normal),
                 18 => (Effect::Command("reload"), State::Normal),
+                20 => (Effect::Tab(TabAction::New), State::Normal),
+                23 => (Effect::Tab(TabAction::Close), State::Normal),
                 27 => (Effect::Dismiss, State::Normal),
                 _ => (Effect::Ignore, State::Normal),
             };
@@ -438,7 +500,7 @@ mod tests {
                         }
                     }
                 }
-                prop_assert!(matches!(&state, State::Address(s) if s.as_bytes() == model));
+                prop_assert!(matches!(&state, State::Address(s) if s.text.as_bytes() == model));
             }
             prop_assert_eq!(state.press(true, key(13, 1)), Effect::Open(String::from_utf8(model).unwrap()));
             prop_assert_eq!(state, State::Normal);
@@ -482,12 +544,15 @@ mod tests {
                         Effect::Text(code, repeat) => format!("text:{code}:{repeat}"),
                         Effect::EditKey { code, repeat, .. } => format!("key:{code}:{repeat}"),
                         Effect::Focus(_) => "tab".into(),
+                        Effect::Tab(TabAction::New) => "tab-new".into(),
+                        Effect::Tab(TabAction::Close) => "tab-close".into(),
+                        Effect::Tab(_) => unreachable!("not a character-only event"),
                     };
                     let (mode, size) = match &state {
                         State::Normal => ("normal", 0),
                         State::Stopped => ("stopped", 0),
                         State::Editing => ("text", 0),
-                        State::Address(s) => ("address", s.len()),
+                        State::Address(s) => ("address", s.text.len()),
                     };
                     assert_eq!(
                         (name.as_str(), mode, size),

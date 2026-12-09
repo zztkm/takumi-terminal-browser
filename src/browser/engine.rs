@@ -29,6 +29,7 @@ pub(super) struct Patch {
     pub size: (u32, u32),
 }
 pub(super) struct Frame {
+    chrome_revision: u32,
     pub edit_ready: bool,
     pub capture_pending: bool,
     pub status: String,
@@ -105,6 +106,7 @@ fn read_frame(r: &mut impl Read, capture: Capture) -> io::Result<Frame> {
     r.read_exact(&mut image)?;
     let size = raw_size.or_else(|| png_size(&image));
     Ok(Frame {
+        chrome_revision: 0,
         edit_ready: flags & 1 != 0,
         capture_pending,
         notice: flags & 2 != 0,
@@ -122,6 +124,27 @@ fn png_size(b: &[u8]) -> Option<(u32, u32)> {
         u32::from_be_bytes(b.get(16..20)?.try_into().ok()?),
         u32::from_be_bytes(b.get(20..24)?.try_into().ok()?),
     ))
+}
+// Version the session envelope independently of the PNG/RGB/damage payloads.
+fn read_reply(r: &mut impl Read, capture: Capture) -> io::Result<(u32, String, Frame)> {
+    let mut h = [0; 16];
+    r.read_exact(&mut h)?;
+    if &h[..4] != b"TTB2" {
+        return Err(bad(
+            "WebView2 host protocol mismatch; rebuild or re-extract the complete ZIP",
+        ));
+    }
+    let tab = u32::from_le_bytes(h[4..8].try_into().unwrap());
+    let len = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
+    if tab == 0 || len > super::keys::ADDRESS_LIMIT {
+        return Err(bad("invalid tab or URL length"));
+    }
+    let mut url = vec![0; len];
+    r.read_exact(&mut url)?;
+    let url = String::from_utf8(url).map_err(|_| bad("invalid WebView2 source URL"))?;
+    let mut frame = read_frame(r, capture)?;
+    frame.chrome_revision = u32::from_le_bytes(h[12..].try_into().unwrap());
+    Ok((tab, url, frame))
 }
 struct Workspace(PathBuf);
 impl Workspace {
@@ -171,7 +194,10 @@ impl Drop for Workspace {
 }
 pub(super) struct Engine {
     child: Child,
-    rx: Receiver<io::Result<Frame>>,
+    rx: Receiver<io::Result<(u32, String, Frame)>>,
+    pub tab: u32,
+    pub chrome_revision: u32,
+    pub source: String,
     _dir: Workspace,
     _host_guard: fs::File,
 }
@@ -221,6 +247,9 @@ impl Engine {
         let engine = Self {
             child,
             rx,
+            tab: 1,
+            chrome_revision: 0,
+            source: String::new(),
             _dir: dir,
             _host_guard: host_guard,
         };
@@ -228,7 +257,7 @@ impl Engine {
             .name("WebView2 frame pipe".into())
             .spawn(move || {
                 loop {
-                    let result = read_frame(&mut pipe, capture);
+                    let result = read_reply(&mut pipe, capture);
                     let stop = result.is_err();
                     if tx.send(result).is_err() || stop {
                         break;
@@ -238,7 +267,14 @@ impl Engine {
         Ok(engine)
     }
     pub fn request(&mut self, cmd: &str) -> io::Result<Frame> {
-        debug_assert!(cmd.len() < 4200 && !cmd.contains(['\r', '\n']));
+        let limit = if cmd.starts_with("toolbar ") {
+            5000
+        } else {
+            4200
+        };
+        if cmd.len() > limit || cmd.contains(['\r', '\n']) {
+            return Err(bad("invalid host command"));
+        }
         let input = self
             .child
             .stdin
@@ -246,10 +282,16 @@ impl Engine {
             .ok_or_else(|| bad("closed WebView2 host"))?;
         writeln!(input, "{cmd}")?;
         input.flush()?;
-        let frame = self
+        let (tab, source, frame) = self
             .rx
             .recv_timeout(Duration::from_secs(25))
             .map_err(|_| bad("WebView2 response timeout or disconnection"))??;
+        if tab != self.tab && !cmd.starts_with("tabs ") {
+            return Err(bad("unexpected WebView2 tab"));
+        }
+        self.tab = tab;
+        self.source = source;
+        self.chrome_revision = frame.chrome_revision;
         if frame.capture_pending
             && !matches!(
                 cmd,
@@ -992,6 +1034,125 @@ mod tests {
         server.join().expect("test HTTP server")?;
         assert!(result?.notice);
         assert_ne!(e.request("paint")?.status, format!("{local}#redirected"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_envelope_is_bounded_and_keeps_source_separate_from_notices() {
+        let source = "https://example.org/long";
+        let envelope = |id: u32, len: u32| {
+            [
+                b"TTB2".as_slice(),
+                &id.to_le_bytes(),
+                &len.to_le_bytes(),
+                &42u32.to_le_bytes(),
+            ]
+            .concat()
+        };
+        for header in [envelope(0, 4), envelope(1, 4097), vec![0; 16]] {
+            assert!(read_reply(&mut header.as_slice(), PNG).is_err());
+        }
+        let mut bytes = envelope(7, source.len() as u32);
+        bytes.extend(source.bytes());
+        bytes.extend(packet(b"RBA1", 2, b"No history", b""));
+        let (tab, url, f) = read_reply(&mut bytes.as_slice(), PNG).unwrap();
+        assert_eq!(
+            (tab, url.as_str(), f.status.as_str()),
+            (7, source, "No history")
+        );
+        assert!(f.image.is_empty() && f.notice);
+        assert_eq!(f.chrome_revision, 42);
+    }
+
+    #[test]
+    #[ignore = "requires built WebView2 host + desktop runtime"]
+    fn webview2_tab_lifecycle() -> io::Result<()> {
+        for capture in [PNG, Capture::Damage, Capture::Rgb] {
+            let size = (800, 500);
+            let mut e = Engine::start_at(&host_exe(), size, capture)?;
+            let path = e._dir.0.clone();
+            let home = super::super::HOME;
+            let reader = "https://rex-browser.invalid/reader.html";
+            e.request(&format!("open {reader}"))?;
+            e.request(&format!("open {home}"))?;
+            e.request("next")?;
+            assert!(e.request("tab-edit")?.edit_ready);
+            assert!(e.request("form-text retained")?.edit_ready);
+            e.request("end-text")?;
+            let scrolled = e.request("down")?;
+            let idle = e.request("toolbar 800x40 80 r:3,a:77,n:80 -1 0 ")?;
+            assert_eq!(idle.size, Some((800, 40)));
+            let edit = e.request("toolbar 800x40 80 r:3,a:77,n:80 0 1 https://example.org/")?;
+            assert_eq!(edit.size, idle.size);
+            assert_ne!(edit.image, idle.image);
+            if capture == Capture::Rgb {
+                let background = &idle.image[..3];
+                assert_eq!(background, &[250; 3]);
+                // No fill/border around the resting URL; padding above and below
+                // the icon/text stays on the same flat background.
+                for y in [1, 34] {
+                    assert!(
+                        idle.image[y * 2400..(y + 1) * 2400]
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .all(|p| p == background)
+                    );
+                }
+                for (x0, x1) in [(0, 30), (200, 600), (770, 800)] {
+                    assert!((8..28).any(|y| {
+                        (x0..x1).any(|x| &idle.image[y * 2400 + x * 3..][..3] != background)
+                    }));
+                }
+            }
+            if capture == PNG {
+                assert!(e.request("refresh-scroll")?.capture_pending);
+            }
+            let b = e.request("tabs new 2 800x480")?;
+            assert!(!b.notice && b.patch.is_none());
+            assert_eq!(b.size, Some((800, 480)));
+            assert_eq!((e.tab, e.source.as_str()), (2, home));
+            assert!(e.request("back")?.notice); // B does not inherit A's history
+            let long = format!("{reader}?{}", "a".repeat(1300));
+            e.request(&format!("open {long}"))?;
+            e.request("reload")?;
+            assert_eq!(e.source, long); // Not the 1024-char legacy status field.
+            let failed = e.request("tabs new 1 800x480")?;
+            assert!(failed.notice && failed.image.is_empty() && e.tab == 2 && e.source == long);
+            if capture == PNG {
+                assert!(e.request("refresh-scroll")?.capture_pending);
+            }
+            let a = e.request("tabs switch 1 800x500")?;
+            assert_eq!((e.tab, e.source.as_str()), (1, home));
+            assert!(!a.edit_ready && a.patch.is_none());
+            assert_eq!(a.size, Some(size));
+            assert!(
+                a.image == scrolled.image,
+                "scroll position or document changed in background"
+            );
+            if capture == PNG {
+                assert!(e.request("poll-refresh")?.image.is_empty());
+            }
+            // Submit A's original unsaved form value after switching away and back.
+            e.request("next")?;
+            assert!(e.request("tab-edit")?.edit_ready);
+            e.request("form-key 9 1 0")?;
+            e.request("follow")?;
+            assert_eq!(e.source, format!("{reader}?note=retained"));
+            e.request("back")?;
+            e.request("back")?;
+            assert_eq!(e.source, reader);
+            if capture == PNG {
+                assert!(e.request("refresh-scroll")?.capture_pending);
+            }
+            let b = e.request("tabs close 2 640x400")?;
+            assert!(b.patch.is_none() && !b.notice);
+            assert_eq!((e.tab, b.size), (2, Some((640, 400))));
+            assert_eq!(e.source, long);
+            assert!(e.request("tabs switch 1 640x400")?.notice); // Closed ID is gone.
+            drop(e);
+            assert!(!path.exists(), "tab controllers must release the profile");
+        }
         Ok(())
     }
 

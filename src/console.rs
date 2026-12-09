@@ -45,7 +45,7 @@ fn decode(r: &Record) -> Option<InputEvent> {
             // Navigation/edit keys and browser shortcuts may have UnicodeChar=0.
             let visible = k.unit != 0
                 || matches!(k.virtual_key, 8 | 9 | 13 | 27 | 35..=40 | 46 | 0x74..=0x75)
-                || (k.modifiers & 0x0c != 0 && matches!(k.virtual_key, 0x4c | 0x52)) // Ctrl+L/R
+                || (k.modifiers & 0x0c != 0 && matches!(k.virtual_key, 0x41 | 0x4c | 0x52 | 0x54 | 0x57)) // Ctrl+A/L/R/T/W
                 || (k.modifiers & 0x03 != 0 && k.virtual_key == 0x44); // Alt+D
             (k.down != 0 && visible).then_some(InputEvent::Key(KeyPress {
                 unit: k.unit,
@@ -314,6 +314,10 @@ fn browser_decodes_native_shortcuts_without_unicode() {
     for (virtual_key, modifiers) in [
         (0x4c, 0x08),
         (0x52, 0x04),
+        (0x54, 0x08),
+        (0x57, 0x08),
+        (0x41, 0x08),
+        (9, 0x18),
         (0x44, 0x02),
         (0x25, 0x02),
         (0x27, 0x02),

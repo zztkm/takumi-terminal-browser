@@ -6,7 +6,7 @@ import Std
 namespace BrowserKeys
 
 inductive State where
-  | normal | address (chars : List Char) | editing | stopped
+  | normal | address (chars : List Char) | selected (chars : List Char) | editing | stopped
   deriving DecidableEq, Repr
 
 abbrev Result := State × String
@@ -34,6 +34,7 @@ def inNormal (vim ready : Bool) (u : Nat) : Result :=
 
 def inAddress (xs : List Char) (u n : Nat) : Result :=
   if u = 27 then (.normal, "dismiss")
+  else if u = 1 then (if xs.isEmpty then .address [] else .selected xs, "draft")
   else if u = 13 then (.normal, "open:" ++ String.mk xs)
   else if u = 8 ∨ u = 127 then (.address (xs.take (xs.length - n)), "draft")
   else if 33 ≤ u ∧ u ≤ 126 then
@@ -54,9 +55,15 @@ def inEditing (u n : Nat) : Result :=
 def step (vim ready : Bool) (s : State) (u n : Nat) : Result :=
   if n = 0 ∨ s = .stopped then (s, "ignore")
   else if u = 3 then (.stopped, "quit")
+  else if u = 20 then (s, "tab-new")
+  else if u = 23 then (s, "tab-close")
   else match s with
     | .normal => inNormal vim ready u
     | .address xs => inAddress xs u n
+    | .selected xs =>
+      if u = 8 ∨ u = 127 ∨ (33 ≤ u ∧ u ≤ 126) then inAddress [] u n
+      else if u = 13 ∨ u = 27 then inAddress xs u n
+      else (s, if u = 1 then "draft" else "ignore")
     | .editing => inEditing u n
     | .stopped => (.stopped, "ignore")
 
@@ -69,7 +76,9 @@ theorem plain_printable (u n : Nat) (ready : Bool) (lo : 32 ≤ u) (_hi : u ≤ 
   have h13 : u ≠ 13 := by omega
   have h18 : u ≠ 18 := by omega
   have h27 : u ≠ 27 := by omega
-  by_cases h : n = 0 <;> simp [step, inNormal, h, h3, h9, h12, h13, h18, h27]
+  have h20 : u ≠ 20 := by omega
+  have h23 : u ≠ 23 := by omega
+  by_cases h : n = 0 <;> simp [step, inNormal, h, h3, h9, h12, h13, h18, h20, h23, h27]
 
 def runKeys (vim ready : Bool) (s : State) : List (Nat × Nat) → State × List String
   | [] => (s, [])
@@ -105,7 +114,7 @@ def observation : State → String × Nat
   | .normal => ("normal", 0)
   | .stopped => ("stopped", 0)
   | .editing => ("text", 0)
-  | .address xs => ("address", xs.length)
+  | .address xs | .selected xs => ("address", xs.length)
 
 def checkTraces (input : String) : IO Unit := do
   let mut vim := false

@@ -17,7 +17,7 @@ ttb browse                   # Rex (Kitty Graphics, the default)
 ttb browse --graphics sixel  # Windows Terminal (experimental)
 ```
 
-TTB doesn't detect your terminal automatically. Append an HTTP(S) or local `file:///C:/path/to/index.html` URL; otherwise TTB opens the bundled offline home page. Open the URL prompt with `Ctrl+l`, `Alt+d`, or `F6`. Use `Alt+Left` / `Alt+Right` to go back / forward, and `F5` or `Ctrl+r` to reload. Press `Ctrl+C` to quit. Run `ttb browse --help` for options.
+TTB doesn't detect your terminal automatically. Append an HTTP(S) or local `file:///C:/path/to/index.html` URL; otherwise TTB opens the bundled offline home page. Click the address bar (or press `Ctrl+L`, `Alt+D`, or `F6`) to replace the current URL. Click **↻** to reload the page or **+** to open another browser tab in the same pane. Click a tab label to switch and **×** to close the active tab. Keyboard equivalents are `Ctrl+T`, `Ctrl+(Shift+)Tab`, and `Ctrl+W`. Use `Alt+Left` / `Alt+Right` to go back / forward, and `F5` or `Ctrl+r` to reload. Press `Ctrl+C` to quit. Run `ttb browse --help` for options.
 
 For local HTML, use a drive-letter `file:` URL and percent-encode spaces and non-ASCII characters. UNC URLs, directory browsing, and navigation from a web page to a local file are not supported.
 

@@ -1,5 +1,7 @@
 //! Persistent WebView2 document, with input and coalesced paint-driven snapshots.
 //! Browser input is never interpreted as a shell command or terminal markup.
+mod address;
+mod chrome;
 mod engine;
 mod keys;
 mod refresh;
@@ -9,6 +11,7 @@ use crate::{
     input::Reader,
     size::{Pair, Sizes},
 };
+use chrome::{HEADER_ROWS, Hit, Strip, TabAction, Tabs};
 use engine::{Capture, Engine, Frame};
 use keys::{Effect, State};
 use refresh::{REFRESH, REFRESH_SCROLL, RefreshClock};
@@ -34,7 +37,8 @@ Use --graphics sixel for Windows Terminal (experimental, bottom row reserved).
 Kitty full-PNG auto-capture runs alongside input by default.
 --trace-frames reports timings and byte counts to stderr.
 Left-click a link, wheel to scroll, Tab to focus, Enter to activate, Ctrl+C to quit.
-Open the URL prompt with Ctrl+l, Alt+d or F6 (Enter to navigate, Esc to cancel).
+Click the URL or use Ctrl+l, Alt+d or F6 (Enter to navigate, Esc to cancel).
+Click + / Ctrl+T for a new tab; click a label or Ctrl+(Shift+)Tab to switch, × / Ctrl+W to close.
 Go back/forward with Alt+Left/Alt+Right and reload with F5 or Ctrl+r. No --vim needed.
 Click or Tab to a plain text field to type ASCII directly; Backspace, Delete and arrows edit the field.
 Esc leaves the field without undoing edits; Enter and Tab behave as form keys.
@@ -115,13 +119,15 @@ struct Geometry {
     px: Pair,
 }
 impl Geometry {
+    fn toolbar_size(self) -> Pair {
+        (self.px.0, HEADER_ROWS * (self.px.1 / self.grid.1))
+    }
     fn capture_size(self, graphics: Graphics) -> Pair {
-        match graphics {
-            Graphics::Kitty => self.px,
-            // Windows Terminal reports Sixel virtual pixels, not physical pixels.
-            // The reserved cell row never becomes part of the WebView2 viewport.
-            Graphics::Sixel => (self.px.0, self.px.1 - self.px.1 / self.grid.1),
-        }
+        let rows = self.grid.1 - HEADER_ROWS - u32::from(graphics == Graphics::Sixel);
+        (self.px.0, rows * (self.px.1 / self.grid.1))
+    }
+    fn page_origin(self) -> String {
+        format!("\x1b[{};1H", HEADER_ROWS + 1)
     }
     fn page_point(self, cell: (i16, i16), origin: (i16, i16), bottom_line: bool) -> Option<Pair> {
         let col = u32::try_from(i32::from(cell.0) - i32::from(origin.0)).ok()?;
@@ -130,14 +136,36 @@ impl Geometry {
             return None;
         }
         let (cw, ch) = (self.px.0 / self.grid.0, self.px.1 / self.grid.1);
-        Some((col * cw + cw / 2, row * ch + ch / 2))
+        Some((
+            col * cw + cw / 2,
+            row.checked_sub(HEADER_ROWS)? * ch + ch / 2,
+        ))
     }
     fn placement(self, bottom_line: bool) -> Placement {
         Placement {
             id: Id::MIN,
             columns: Id::new(self.grid.0).unwrap(),
-            rows: Id::new(self.grid.1 - u32::from(bottom_line)).unwrap(),
+            rows: Id::new(self.grid.1 - HEADER_ROWS - u32::from(bottom_line)).unwrap(),
         }
+    }
+    /// Position and place as one VT write, after the image is stored. Never
+    /// anchor a new frame at the last cursor position used to paint chrome.
+    fn kitty_put(self, id: Id, cropped: bool) -> String {
+        let p = self.placement(cropped);
+        let put = if cropped {
+            let height = p.rows.get() * (self.px.1 / self.grid.1);
+            graphics::crop_put(
+                id,
+                p,
+                0,
+                Id::new(self.px.0).unwrap(),
+                Id::new(height).unwrap(),
+                Replies::Quiet,
+            )
+        } else {
+            graphics::put(id, p, Replies::Quiet)
+        };
+        self.page_origin() + &put
     }
     fn measure(inp: Port, out: Port, graphics: Graphics) -> io::Result<Self> {
         let _vt = console::input_mode(inp, true)?;
@@ -242,7 +270,7 @@ fn wheel_delta(cell: (i16, i16), delta: i16, queue: &mut VecDeque<InputEvent>) -
     -total.clamp(-3840, 3840) // Win32 positive is up; Chromium positive deltaY is down
 }
 // Report a click once, on release in the same visible cell as the press.
-fn click_point(pressed: &mut Option<Pair>, down: bool, hit: Option<Pair>) -> Option<Pair> {
+fn click_point<T: Copy + Eq>(pressed: &mut Option<T>, down: bool, hit: Option<T>) -> Option<T> {
     if down {
         *pressed = hit;
         None
@@ -287,12 +315,18 @@ struct Screen {
     id: Id,
     has_image: bool,
     line_row: Option<u32>,
+    chrome: Strip,
+    chrome_id: Id,
+    chrome_key: Option<(Geometry, u32, Option<address::Draft>)>,
     trace_frames: bool,
 }
 impl Drop for Screen {
     fn drop(&mut self) {
         if self.graphics == Graphics::Kitty {
             let _ = self.out.write(graphics::delete(self.id, None).as_bytes());
+            let _ = self
+                .out
+                .write(graphics::delete(self.chrome_id, None).as_bytes());
         }
         let _ = self
             .out
@@ -315,25 +349,96 @@ impl Screen {
     fn bottom_reserved(&self) -> bool {
         self.graphics == Graphics::Sixel || self.line_row.is_some()
     }
-    fn clear_image(&self) -> io::Result<()> {
+    fn toolbar(
+        &mut self,
+        g: Geometry,
+        tabs: &Tabs,
+        keyboard: &State,
+        engine: &mut Engine,
+    ) -> io::Result<()> {
+        let draft = if let State::Address(d) = keyboard {
+            Some(d)
+        } else {
+            None
+        };
+        if self.chrome_key.as_ref().is_some_and(|(grid, rev, d)| {
+            *grid == g && *rev == engine.chrome_revision && d.as_ref() == draft
+        }) {
+            return Ok(());
+        }
+        let strip = tabs.strip(g.grid.0, (g.px.0 / g.grid.0, g.px.1 / g.grid.1));
+        let size = g.toolbar_size();
+        let f = engine.request(&strip.command(size, draft))?;
+        if f.notice || f.patch.is_some() || f.size != Some(size) || f.image.is_empty() {
+            return Err(bad(
+                "invalid toolbar raster; rebuild the matching WebView2 host",
+            ));
+        }
+        self.out.write(b"\x1b[H")?;
         match self.graphics {
-            Graphics::Kitty => self.out.write(graphics::delete(self.id, None).as_bytes()),
+            Graphics::Kitty => {
+                graphics::transfer(
+                    Pixels::Png(&f.image),
+                    self.chrome_id,
+                    None,
+                    Replies::Quiet,
+                    |s| self.out.write(s.as_bytes()),
+                )?;
+                let place = Placement {
+                    id: Id::MIN,
+                    columns: Id::new(g.grid.0).unwrap(),
+                    rows: Id::new(HEADER_ROWS).unwrap(),
+                };
+                self.out.write(
+                    format!(
+                        "\x1b[H{}",
+                        graphics::put(self.chrome_id, place, Replies::Quiet)
+                    )
+                    .as_bytes(),
+                )?;
+            }
+            Graphics::Sixel => {
+                // Leave the same small bottom inset unpainted as the alpha
+                // strip in the Kitty PNG. Never touch the page image or its diff base.
+                let h = size.1 - (size.1 / 10);
+                let len = (size.0 * h * 3) as usize;
+                self.out
+                    .write(sixel::encode(size.0, h, &f.image[..len])?.as_bytes())?;
+            }
+        }
+        self.out.write(g.page_origin().as_bytes())?;
+        self.chrome_key = Some((g, engine.chrome_revision, draft.cloned()));
+        self.chrome = strip;
+        Ok(())
+    }
+    fn clear_image(&mut self) -> io::Result<()> {
+        self.chrome = Strip::default();
+        self.chrome_key = None;
+        match self.graphics {
+            Graphics::Kitty => {
+                self.out
+                    .write(graphics::delete(self.chrome_id, None).as_bytes())?;
+                self.out.write(graphics::delete(self.id, None).as_bytes())
+            }
             Graphics::Sixel => self.out.write(b"\x1b[2J"),
         }
     }
     fn resize(&mut self, g: Geometry, engine: &mut Engine) -> io::Result<bool> {
-        if self.graphics == Graphics::Sixel {
-            self.clear_image()?; // A resized viewport may expose pixels from the old frame.
-            self.line_row = None;
-        }
+        self.reset_surface()?;
         let (w, h) = g.capture_size(self.graphics);
         self.show(g, engine, &format!("resize {w}x{h}"))
+    }
+    fn reset_surface(&mut self) -> io::Result<()> {
+        self.clear_image()?;
+        self.has_image = false;
+        self.line_row = None;
+        self.out.write(b"\x1b[2J")
     }
     fn line(&mut self, g: Geometry, msg: &str) -> io::Result<()> {
         // Only a prompt or an operation notice temporarily covers the last row.
         // Crop the existing placement; don't reflow the page or retransmit it on each keystroke.
         if !self.bottom_reserved() && self.has_image {
-            self.put_above_line(g)?;
+            self.out.write(g.kitty_put(self.id, true).as_bytes())?;
         }
         self.line_row = Some(g.grid.1);
         self.out.write(
@@ -355,27 +460,10 @@ impl Screen {
         if self.line_row.is_some() {
             self.erase_line()?;
             if self.has_image && self.graphics == Graphics::Kitty {
-                self.out.write(b"\x1b[H")?;
-                self.out
-                    .write(graphics::put(self.id, g.placement(false), Replies::Quiet).as_bytes())?;
+                self.out.write(g.kitty_put(self.id, false).as_bytes())?;
             }
         }
         Ok(())
-    }
-    fn put_above_line(&self, g: Geometry) -> io::Result<()> {
-        let height = g.px.1 - g.px.1 / g.grid.1;
-        self.out.write(b"\x1b[H")?;
-        self.out.write(
-            graphics::crop_put(
-                self.id,
-                g.placement(true),
-                0,
-                Id::new(g.px.0).unwrap(),
-                Id::new(height).unwrap(),
-                Replies::Quiet,
-            )
-            .as_bytes(),
-        )
     }
     // Count only the image payload commands, not cursor moves or independent placement.
     fn draw(&self, g: Geometry, f: &Frame) -> io::Result<TransferStats> {
@@ -404,21 +492,12 @@ impl Screen {
             )?;
         } else if self.graphics == Graphics::Sixel {
             let data = sixel::encode(w, h, &f.image)?;
-            self.out.write(b"\x1b[H")?;
+            self.out.write(g.page_origin().as_bytes())?;
             send(&data)?;
         } else {
-            self.out.write(b"\x1b[H")?;
-            let placement = self.line_row.is_none().then(|| g.placement(false));
-            graphics::transfer(
-                Pixels::Png(&f.image),
-                self.id,
-                placement,
-                Replies::Quiet,
-                send,
-            )?;
-            if placement.is_none() {
-                self.put_above_line(g)?; // Keep the draft/notice visible; never edit its text.
-            }
+            graphics::transfer(Pixels::Png(&f.image), self.id, None, Replies::Quiet, send)?;
+            self.out
+                .write(g.kitty_put(self.id, self.line_row.is_some()).as_bytes())?;
         }
         Ok(stats)
     }
@@ -515,9 +594,6 @@ impl Screen {
         } else {
             // Keep Sixel and recovery without a base image on the full redraw path.
             keyboard.edit_reply(self.show(g, engine, cmd)?);
-            if let State::Address(s) = keyboard {
-                self.line(g, &address_line(s, g.grid.0))?;
-            }
             refresh.redrawn(Instant::now(), *keyboard == State::Editing);
         }
         Ok(())
@@ -613,11 +689,6 @@ impl Screen {
         Ok(f.edit_ready)
     }
 }
-fn address_line(s: &str, cols: u32) -> String {
-    const PREFIX: &str = "Open: ";
-    let keep = (cols as usize).saturating_sub(PREFIX.len() + 1);
-    format!("{PREFIX}{}", &s[s.len().saturating_sub(keep)..])
-}
 struct BrowseOptions {
     url: String,
     vim: bool,
@@ -685,16 +756,22 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
     let _in = console::browser_input_mode(inp)?;
     let mut g = Geometry::measure(inp, out, options.graphics)?;
     let mut engine = Engine::start(g.capture_size(options.graphics), options.capture)?;
+    let id = fresh_id();
+    let chrome_id = Id::new(id.get().wrapping_add(1)).unwrap_or(Id::MIN);
     let mut screen = Screen {
         out,
         graphics: options.graphics,
-        id: fresh_id(),
+        id,
+        chrome_id,
         has_image: false,
         line_row: None,
+        chrome: Strip::default(),
+        chrome_key: None,
         trace_frames: options.trace_frames,
     };
-    out.write(b"\x1b[?1049h\x1b[?25l\x1b[?1006h\x1b[?1000h")?;
+    out.write(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[?25l\x1b[?1006h\x1b[?1000h")?;
     screen.show(g, &mut engine, &format!("open {}", options.url))?;
+    let mut tabs = Tabs::default();
     let mut keyboard = State::Normal;
     let mut pending = VecDeque::new();
     let mut pressed = None;
@@ -708,14 +785,12 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         if viewport.size != g.grid {
             g = Geometry::measure(inp, out, options.graphics)?;
             let editing = screen.resize(g, &mut engine)?;
-            if matches!(keyboard, State::Address(_)) {
-                keyboard = State::Normal;
-            }
             keyboard.edit_reply(editing);
             refresh.redrawn(Instant::now(), keyboard == State::Editing);
             pressed = None;
             continue; // Re-read the origin too; the resize may have settled on a later grid.
         }
+        screen.toolbar(g, &tabs, &keyboard, &mut engine)?;
         let now = Instant::now();
         let due_at = if in_flight.is_some() {
             poll_at
@@ -790,29 +865,44 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
         if !matches!(event, InputEvent::LeftButton { .. }) {
             pressed = None;
         }
-        let key = match event {
+        let effect = match event {
             InputEvent::CancelClick => continue,
             InputEvent::LeftButton { cell, down } => {
-                let hit = if matches!(keyboard, State::Normal | State::Editing) && screen.has_image
-                {
+                let col = i32::from(cell.0) - i32::from(viewport.origin.0);
+                let row = i32::from(cell.1) - i32::from(viewport.origin.1);
+                let hit = if (0..HEADER_ROWS as i32).contains(&row) {
+                    u32::try_from(col).ok().and_then(|c| screen.chrome.hit(c))
+                } else if !matches!(keyboard, State::Address(_)) && screen.has_image {
                     g.page_point(cell, viewport.origin, screen.bottom_reserved())
+                        .map(Hit::Page)
                 } else {
                     None
                 };
-                if let Some(point) = click_point(&mut pressed, down, hit) {
-                    let edit = !options.vim || keyboard == State::Editing;
-                    keyboard.edit_reply(screen.click(
-                        g,
-                        &mut engine,
-                        point,
-                        edit,
-                        &mut refresh,
-                        async_refresh,
-                    )?);
+                let Some(hit) = click_point(&mut pressed, down, hit) else {
+                    continue;
+                };
+                match hit {
+                    Hit::Page(point) => {
+                        let edit = !options.vim || keyboard == State::Editing;
+                        keyboard.edit_reply(screen.click(
+                            g,
+                            &mut engine,
+                            point,
+                            edit,
+                            &mut refresh,
+                            async_refresh,
+                        )?);
+                        continue;
+                    }
+                    Hit::Reload => {
+                        keyboard = State::Normal;
+                        Effect::Command("reload")
+                    }
+                    Hit::Address => keyboard.address(&engine.source),
+                    Hit::Tab(op) => Effect::Tab(op),
                 }
-                continue;
             }
-            InputEvent::Key(k) => k,
+            InputEvent::Key(k) => keyboard.press_at(options.vim, k, &engine.source),
             InputEvent::Wheel { cell, delta } => {
                 let dy = wheel_delta(cell, delta, &mut pending);
                 if let Some((x, y)) = g.page_point(cell, viewport.origin, screen.bottom_reserved())
@@ -828,7 +918,40 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                 continue;
             }
         };
-        let cmd = match keyboard.press(options.vim, key) {
+        let cmd = match effect {
+            Effect::Tab(op) => {
+                if op == TabAction::Close && tabs.len() == 1 {
+                    break;
+                }
+                let Some((id, verb)) = tabs.target(op) else {
+                    if op == TabAction::New {
+                        screen.line(g, "Tab limit reached")?;
+                    }
+                    continue;
+                };
+                // Commit only after the host confirms which controller owns the reply.
+                let (w, h) = g.capture_size(options.graphics);
+                let f = engine.request(&format!("tabs {verb} {id} {w}x{h}"))?;
+                if engine.tab != id {
+                    if !f.notice {
+                        return Err(bad("WebView2 did not acknowledge tab change"));
+                    }
+                    screen.line(g, &f.status)?;
+                    continue;
+                }
+                tabs.commit(id, verb);
+                pressed = None;
+                in_flight = None;
+                input_turns = 0;
+                screen.reset_surface()?;
+                keyboard = State::Normal;
+                keyboard.edit_reply(screen.show_frame(g, &f, "tab", None)?);
+                if op == TabAction::New {
+                    keyboard.address(&engine.source);
+                }
+                refresh = RefreshClock::new(options.graphics, Instant::now());
+                continue;
+            }
             Effect::Ignore => continue,
             Effect::Quit => break,
             Effect::Dismiss => {
@@ -842,9 +965,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> io::Result<u8> {
                     screen.show(g, &mut engine, "end-text")?;
                     refresh.redrawn(Instant::now(), false);
                 }
-                if let State::Address(s) = &keyboard {
-                    screen.line(g, &address_line(s, g.grid.0))?;
-                }
+                screen.dismiss(g)?;
                 continue;
             }
             Effect::BeginText => "begin-text".into(),
@@ -1029,10 +1150,12 @@ mod tests {
             px: (800, 480),
         };
         let origin = (4, 7);
-        assert_eq!(g.page_point(origin, origin, false), Some((5, 10)));
-        assert_eq!(g.page_point((83, 30), origin, false), Some((795, 470)));
+        assert_eq!(g.page_point(origin, origin, false), None);
+        assert_eq!(g.page_point((4, 8), origin, false), None);
+        assert_eq!(g.page_point((4, 9), origin, false), Some((5, 10)));
+        assert_eq!(g.page_point((83, 30), origin, false), Some((795, 430)));
         assert_eq!(g.page_point((83, 30), origin, true), None);
-        assert_eq!(g.page_point((83, 29), origin, true), Some((795, 450)));
+        assert_eq!(g.page_point((83, 29), origin, true), Some((795, 410)));
         for outside in [(4, 6), (3, 9), (84, 9), (4, 31)] {
             assert_eq!(g.page_point(outside, origin, false), None);
         }
@@ -1123,7 +1246,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!((g.grid, g.px), (split, px));
-        assert_eq!(g.page_point((63, 60), (0, 0), false), Some((698, 1331)));
+        assert_eq!(g.page_point((63, 60), (0, 0), false), Some((698, 1287)));
     }
     #[test]
     fn persistent_mismatch_has_a_deadline_and_useful_error() {
@@ -1151,11 +1274,24 @@ mod tests {
             area: Some((800, 480)),
         };
         let g = Geometry::from_sizes((80, 24), (80, 24), s).unwrap();
-        assert_eq!(g.capture_size(Graphics::Kitty), (800, 480));
-        assert_eq!(g.capture_size(Graphics::Sixel), (800, 460));
-        assert_eq!(g.page_point((79, 22), (0, 0), true), Some((795, 450)));
+        assert_eq!(g.toolbar_size(), (800, 40));
+        assert_eq!(g.capture_size(Graphics::Kitty), (800, 440));
+        assert_eq!(g.capture_size(Graphics::Sixel), (800, 420));
+        assert_eq!(g.page_point((79, 22), (0, 0), true), Some((795, 410)));
         assert_eq!(g.page_point((79, 23), (0, 0), true), None);
-        assert_eq!(g.placement(false).rows.get(), 24);
-        assert_eq!(g.placement(true).rows.get(), 23);
+        assert_eq!(g.placement(false).rows.get(), 22);
+        assert_eq!(g.placement(true).rows.get(), 21);
+        for cropped in [false, true] {
+            assert!(
+                g.kitty_put(Id::MIN, cropped)
+                    .starts_with("\x1b[3;1H\x1b_Ga=p,")
+            );
+        }
+        let tiny = Geometry {
+            grid: (10, 4),
+            px: (100, 80),
+        };
+        assert_eq!(tiny.capture_size(Graphics::Sixel), (100, 20));
+        assert_eq!(tiny.page_point((0, 2), (0, 0), true), Some((5, 10)));
     }
 }
