@@ -35,6 +35,8 @@ ttb --version
 
 `--check` reports available updates without downloading the ZIP or changing files. Stable builds only consider stable releases; development builds also consider prereleases. TTB does not check for updates during normal startup.
 
+Older builds cannot detect release tags without a leading `v`. When moving from a `v`-tagged build to the new tag format, install the new release ZIP manually once. The new updater recognizes both formats.
+
 Updating requires internet access and write permission in the installation folder. TTB verifies the ZIP's SHA-256 digest from GitHub and the version of the new executable before replacing the CLI, WebView2 host, SDK DLLs, and bundled documentation. To roll back, close TTB and restore the files together from the backup folder printed by the updater.
 
 ## More information
