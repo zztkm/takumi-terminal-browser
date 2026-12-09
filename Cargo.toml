@@ -1,6 +1,6 @@
 [package]
 name = "takumi-terminal-browser"
-version = "2026.12.0-dev.0"
+version = "2026.12.0-dev.1"
 edition = "2024"
 description = "Takumi Terminal Browser for Windows, using WebView2, Kitty Graphics, and Sixel"
 license = "MIT"
