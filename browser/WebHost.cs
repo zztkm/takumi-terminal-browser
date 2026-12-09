@@ -50,6 +50,8 @@ internal sealed class PageHost:Form {
     ulong refreshNavigation;
     Size refreshSize;
     bool discardRefresh, awaitingContent;
+    bool navigatingLocalFile, visitedLocalFile;
+    FileNavigation fileNavigation;
     string navigationNotice;
     bool fastPng;
     const int MaxPng=40*1024*1024, MaxScreenshotJson=(MaxPng+2)/3*4+256;
@@ -77,7 +79,51 @@ internal sealed class PageHost:Form {
         AutoScaleMode=AutoScaleMode.None;Location=new Point(-30000,-30000);ClientSize=pixels;
         Shown+=async delegate{await Loop();};
     }
-    static bool Allowed(string s){Uri u;return s!=null && s.Length<=4096 && Uri.TryCreate(s,UriKind.Absolute,out u) && (u.Scheme=="https"||u.Scheme=="http") && u.Host.Length!=0 && u.UserInfo.Length==0;}
+    static bool AllowedHttp(string s){Uri u;return s!=null && s.Length<=4096 && Uri.TryCreate(s,UriKind.Absolute,out u) && (u.Scheme=="https"||u.Scheme=="http") && u.Host.Length!=0 && u.UserInfo.Length==0;}
+    static readonly char[] FileUrlSuffix={'?','#'};
+    static bool AsciiLetter(char c){return (c>='A' && c<='Z') || (c>='a' && c<='z');}
+    static Uri LocalFileUri(string s){
+        if(s==null || s.Length<=11 || s.Length>4096 || !s.StartsWith("file:///",StringComparison.OrdinalIgnoreCase)
+            || !AsciiLetter(s[8]) || s[9]!=':' || s[10]!='/' || s[11]=='/' || s.Any(c=>c<=' ' || c>='\x7f' || c=='\\'))return null;
+        int end=s.IndexOfAny(FileUrlSuffix,11);if(end<0)end=s.Length;
+        if(end==11 || s[end-1]=='/')return null;
+        for(int i=11;i<end;i++){
+            char c=s[i];if(c=='/')continue;
+            if(c=='%'){
+                if(i+2>=end || !Uri.IsHexDigit(s[i+1]) || !Uri.IsHexDigit(s[i+2]))return null;
+                c=(char)(16*Uri.FromHex(s[i+1])+Uri.FromHex(s[i+2]));i+=2;
+            }
+            // Do not let URL escapes introduce separators, alternate streams or control characters.
+            if(c<' ' || c=='\x7f' || "\\/:\"*<>?|".IndexOf(c)>=0)return null;
+        }
+        // System.Uri can treat a file URL's query as part of the Windows path.
+        // Use only the document path for validation; navigate with the full URL.
+        Uri uri;
+        if(!Uri.TryCreate(s.Substring(0,end),UriKind.Absolute,out uri) || !uri.IsFile || uri.IsUnc || uri.Host.Length!=0)return null;
+        string path=uri.LocalPath;
+        return path.Length>3 && AsciiLetter(path[0]) && path[1]==':' && path[2]=='\\' && path[path.Length-1]!='\\'?uri:null;
+    }
+    bool OnFilePage {get{return navigatingLocalFile && LocalFileUri(page.Source)!=null;}}
+    sealed class FileNavigation {
+        public readonly Uri Target;
+        public readonly CoreWebView2NavigationKind Kind;
+        public readonly TaskCompletionSource<bool> Started=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        public FileNavigation(Uri target,CoreWebView2NavigationKind kind){Target=target;Kind=kind;}
+    }
+    bool AllowNavigation(CoreWebView2NavigationStartingEventArgs e){
+        var permit=fileNavigation;fileNavigation=null; // Consume on the first top-level start, even on mismatch.
+        Uri local=LocalFileUri(e.Uri);
+        // WebView2 can report IsUserInitiated=false on GoBack even for the
+        // host call (for example after a canceled page history traversal).
+        bool explicitFile=local!=null && permit!=null && e.NavigationKind==permit.Kind
+            && (e.IsUserInitiated || permit.Kind==CoreWebView2NavigationKind.BackOrForward)
+            && String.Equals(local.AbsoluteUri,permit.Target.AbsoluteUri,StringComparison.Ordinal);
+        bool allow=AllowedHttp(e.Uri) || (local!=null && !e.IsRedirected && (explicitFile || OnFilePage)
+            && (explicitFile || File.Exists(local.LocalPath)));
+        if(allow){navigatingLocalFile=local!=null;visitedLocalFile|=navigatingLocalFile;}
+        if(permit!=null)permit.Started.TrySetResult(allow && explicitFile);
+        return allow;
+    }
     async Task Initialize(){
         var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"profile"),null);
         controller=await env.CreateCoreWebView2ControllerAsync(Handle);
@@ -87,7 +133,7 @@ internal sealed class PageHost:Form {
         page.Settings.AreDefaultScriptDialogsEnabled=false;page.IsMuted=true;
         page.NavigationStarting+=(s,e)=>{
             navigation=e.NavigationId;editing=null;
-            if(!Allowed(e.Uri))e.Cancel=true;
+            if(!AllowNavigation(e))e.Cancel=true;
             if(asyncPng){
                 discardRefresh=true;awaitingContent=!e.Cancel;
                 navigationNotice=e.Cancel?"Navigation blocked":null;
@@ -108,7 +154,7 @@ internal sealed class PageHost:Form {
             if(asyncPng && !e.IsSuccess && e.WebErrorStatus!=CoreWebView2WebErrorStatus.OperationCanceled)
                 navigationNotice="Navigation failed: "+e.WebErrorStatus;
         };
-        page.FrameNavigationStarting+=(s,e)=>{if(!Allowed(e.Uri)&&e.Uri!="about:blank"&&e.Uri!="about:srcdoc")e.Cancel=true;};
+        page.FrameNavigationStarting+=(s,e)=>{if(!AllowedHttp(e.Uri)&&e.Uri!="about:blank"&&e.Uri!="about:srcdoc")e.Cancel=true;};
         page.LaunchingExternalUriScheme+=(s,e)=>{e.Cancel=true;};
         page.PermissionRequested+=(s,e)=>{e.State=CoreWebView2PermissionState.Deny;};
         page.BasicAuthenticationRequested+=(s,e)=>{e.Cancel=true;};
@@ -129,6 +175,34 @@ internal sealed class PageHost:Form {
     Task Navigate(Action action,bool deferred){
         if(!deferred)return ObserveNavigation(()=>{action();return Task.FromResult(0);},false);
         editing=null;action();return Task.FromResult(0);
+    }
+    async Task NavigateToFile(Uri target,CoreWebView2NavigationKind kind,Action action,bool deferred){
+        var permit=new FileNavigation(target,kind);
+        try{
+            await Navigate(()=>{fileNavigation=permit;action();},deferred);
+            // The deferred path only waits for the decision, not for content or a frame.
+            if(deferred && (await Task.WhenAny(permit.Started.Task,Task.Delay(2000))!=permit.Started.Task || !await permit.Started.Task))
+                throw new IOException("Local navigation did not start");
+        }finally{if(fileNavigation==permit)fileNavigation=null;}
+    }
+    sealed class HistoryEntry {public string url {get;set;}}
+    sealed class HistoryState {public int currentIndex {get;set;} public HistoryEntry[] entries {get;set;}}
+    async Task TraverseHistory(bool back,bool deferred){
+        Action traverse=back?(Action)page.GoBack:page.GoForward;
+        if(visitedLocalFile && !OnFilePage){
+            // A browser history command may cross from the web to a previously
+            // opened file. Arm only the target of this host command, never a page's history script.
+            string source=page.Source;
+            var history=new JavaScriptSerializer().Deserialize<HistoryState>(await page.CallDevToolsProtocolMethodAsync("Page.getNavigationHistory","{}"));
+            int index=history.currentIndex+(back?-1:1);
+            if(page.Source==source && index>=0 && index<history.entries.Length){
+                Uri local=LocalFileUri(history.entries[index].url);
+                if(local!=null && File.Exists(local.LocalPath)){
+                    await NavigateToFile(local,CoreWebView2NavigationKind.BackOrForward,traverse,deferred);return;
+                }
+            }
+        }
+        await Navigate(traverse,deferred);
     }
     async Task<bool> ObserveNavigation(Func<Task> action,bool optional,Func<Task<bool>> tryFocus=null){
         var done=new TaskCompletionSource<bool>();ulong? id=null;
@@ -252,7 +326,14 @@ internal sealed class PageHost:Form {
     async Task<string> Act(string cmd,bool deferred=false){
         bool editOnClick=cmd.StartsWith(ClickEdit,StringComparison.Ordinal);
         if(cmd.StartsWith("open ",StringComparison.Ordinal)){
-            string uri=cmd.Substring(5);if(!Allowed(uri))throw new ArgumentException();await Navigate(()=>page.Navigate(uri),deferred);
+            string uri=cmd.Substring(5);
+            Uri local=LocalFileUri(uri);
+            if(local!=null){
+                if(!File.Exists(local.LocalPath))return "Local file not found or inaccessible";
+                if(OnFilePage)await Navigate(()=>page.Navigate(uri),deferred);
+                else await NavigateToFile(local,CoreWebView2NavigationKind.NewDocument,()=>page.Navigate(uri),deferred);
+            }else if(AllowedHttp(uri))await Navigate(()=>page.Navigate(uri),deferred);
+            else throw new ArgumentException();
         } else if(editOnClick || cmd.StartsWith("click ",StringComparison.Ordinal)){
             await PageClick(cmd.Substring(editOnClick?ClickEdit.Length:6),editOnClick,deferred:deferred);
         } else if(cmd.StartsWith("wheel ",StringComparison.Ordinal)){
@@ -262,8 +343,8 @@ internal sealed class PageHost:Form {
             if(parts.Length!=2||!int.TryParse(parts[0],out w)||!int.TryParse(parts[1],out h)||w<1||h<1||w>4096||h>4096||(long)w*h>8294400)throw new ArgumentException();
             ClientSize=new Size(w,h);controller.Bounds=new Rectangle(Point.Empty,ClientSize);
         } else switch(cmd){
-            case "back": if(!page.CanGoBack)return "No back history";await Navigate(page.GoBack,deferred);break;
-            case "forward": if(!page.CanGoForward)return "No forward history";await Navigate(page.GoForward,deferred);break;
+            case "back": if(!page.CanGoBack)return "No back history";await TraverseHistory(true,deferred);break;
+            case "forward": if(!page.CanGoForward)return "No forward history";await TraverseHistory(false,deferred);break;
             case "reload":await Navigate(page.Reload,deferred);break;
             case "down":case "up":await page.ExecuteScriptAsync("window.scrollBy({top:"+(cmd=="down"?"1":"-1")+"*innerHeight*0.7,behavior:'instant'})");break;
             case "tab":case "shift-tab":case "tab-edit":case "shift-tab-edit":{
@@ -280,12 +361,19 @@ internal sealed class PageHost:Form {
                 break;
             case "next":
                 // A keyboard-only link picker, not a synthetic click or arbitrary JS interface.
-                string found=await page.ExecuteScriptAsync(@"(()=>{const a=Array.from(document.querySelectorAll('a[href]')).filter(x=>/^https?:$/.test(x.protocol)&&x.getClientRects().length);if(!a.length)return false;const e=a[(a.indexOf(document.activeElement)+1)%a.length];e.focus();e.scrollIntoView({block:'nearest'});return true})()");
+                string found=await page.ExecuteScriptAsync(@"(()=>{const a=Array.from(document.querySelectorAll('a[href]')).filter(x=>(/^https?:$/.test(x.protocol)"+(OnFilePage?"||x.protocol==='file:'":"")+@")&&x.getClientRects().length);if(!a.length)return false;const e=a[(a.indexOf(document.activeElement)+1)%a.length];e.focus();e.scrollIntoView({block:'nearest'});return true})()");
                 if(found!="true")return "No selectable links";break;
             case "follow":
                 string json=await page.ExecuteScriptAsync("(()=>{const e=document.activeElement;return e&&e.tagName==='A'?e.href.slice(0,4097):null})()");
                 string href=new JavaScriptSerializer().Deserialize<string>(json);
-                if(Allowed(href))await Navigate(()=>page.Navigate(href),deferred);
+                if(AllowedHttp(href))await Navigate(()=>page.Navigate(href),deferred);
+                else if(LocalFileUri(href)!=null){
+                    if(!OnFilePage)return "Local file links are blocked on web pages";
+                    // Activate file links in the renderer, so the host does not
+                    // elevate a page-controlled href into an explicit open command.
+                    if(deferred)await DispatchKey("Enter",13,false);
+                    else await ObserveNavigation(()=>DispatchKey("Enter",13,false),true);
+                }
                 else if(await page.ExecuteScriptAsync("document.activeElement.matches('button:not(:disabled),input[type=submit]:not(:disabled),input[type=button]:not(:disabled)')")=="true"){
                     if(deferred)await page.ExecuteScriptAsync("document.activeElement.click()");
                     else await ObserveNavigation(()=>page.ExecuteScriptAsync("document.activeElement.click()"),true);

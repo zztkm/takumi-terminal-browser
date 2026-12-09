@@ -24,12 +24,15 @@ ttb browse                   # Rex
 ttb browse --graphics sixel  # Windows Terminal
 ```
 
-URL を省略すると、ネット接続不要の同梱ホームが開きます。別のページを開くには最後に HTTP(S) URL を渡します。
+URL を省略すると、ネット接続不要の同梱ホームが開きます。別のページを開くには最後に HTTP(S) またはローカルファイルの URL を渡します。
 
 ```powershell
 ttb browse https://example.org/
 ttb browse --graphics sixel https://example.org/
+ttb browse "file:///C:/dev/my-crate/target/doc/my_crate/index.html"
 ```
+
+ローカルファイルはドライブ文字付きの `file:` URL を使い、空白や日本語はパーセントエンコードします。UNC URL・ディレクトリ一覧・Web ページからローカルファイルへの遷移には対応しません。
 
 - 左クリックでリンクを開き、ホイールでスクロールします。`Tab` / `Shift+Tab` でフォーカスを移動し、`Enter` でリンクやボタンを押します。
 - 通常モードではテキスト欄にフォーカスすると ASCII を直接入力でき、Backspace や矢印キーで編集できます。ページの描画は入力しなくても更新されます。
